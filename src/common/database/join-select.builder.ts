@@ -1,6 +1,9 @@
-import { EntityTarget, ObjectLiteral, SelectQueryBuilder } from 'typeorm';
+import { SelectQueryBuilder } from 'typeorm';
 
-export class JoinSelectBuilder<T extends ObjectLiteral> {
+/** 兼容 TypeORM 0.2.x 与 0.3.x 的实体类或物理表名类型 */
+export type JoinTarget = Function | string;
+
+export class JoinSelectBuilder<T extends Record<string, any> = any> {
   constructor(
     private readonly qb: SelectQueryBuilder<T>,
     private readonly rootAlias: string,
@@ -13,14 +16,9 @@ export class JoinSelectBuilder<T extends ObjectLiteral> {
   }
 
   /**
-   * 1. 【推荐：配合 static readonly 字段常量 + paginateRaw 使用】
-   * 将多表字段安全投影为 RepositoryVO 属性别名（自动调用当前数据库驱动的 escape，兼容 MySQL 反引号与 PG 双引号）
-   * 示例：
-   * .selectColumnsAs<OrderRepositoryVo>({
-   *   id: O.col(O.COL_ID),
-   *   orderNo: O.col(O.COL_ORDER_NO),
-   *   customerName: C.col(C.COL_NAME),
-   * })
+   * 1. 【LaKeel Cloud + PostgreSQL 推荐模式：配合 static readonly 字段常量 + paginateRaw】
+   * 将多表字段安全投影为 RepositoryVO 属性别名。
+   * 内部调用 qb.escape(voKey)（PostgreSQL 下自动生成 AS "orderNo"，防止未加引号别名被折叠为全小写 orderno）
    */
   selectColumnsAs<Vo extends Record<string, any> = Record<string, any>>(
     mapping: { [K in keyof Vo]?: string },
@@ -39,8 +37,7 @@ export class JoinSelectBuilder<T extends ObjectLiteral> {
   }
 
   /**
-   * 2. 自定义原生投影表达式（支持聚合函数或复杂表达式，配合 paginateRaw 使用）
-   * 示例：.selectRaw(['o.id AS "id"', 'COALESCE(o.amount, 0) AS "amount"'])
+   * 2. 自定义原生投影表达式（支持 COALESCE / SUM / COUNT 等函数，PostgreSQL 驼峰别名请加双引号 AS "xxx"）
    */
   selectRaw(selections: string[]): this {
     if (selections.length > 0) {
@@ -69,7 +66,7 @@ export class JoinSelectBuilder<T extends ObjectLiteral> {
     alias: string,
     fields: string[],
     condition?: string,
-    parameters?: ObjectLiteral,
+    parameters?: Record<string, any>,
   ): this {
     this.assertValidIdentifier(relation);
     this.assertValidIdentifier(alias);
@@ -89,7 +86,7 @@ export class JoinSelectBuilder<T extends ObjectLiteral> {
     alias: string,
     fields: string[],
     condition?: string,
-    parameters?: ObjectLiteral,
+    parameters?: Record<string, any>,
   ): this {
     this.assertValidIdentifier(relation);
     this.assertValidIdentifier(alias);
@@ -102,13 +99,13 @@ export class JoinSelectBuilder<T extends ObjectLiteral> {
   }
 
   /**
-   * 6. 【无装饰器 / static readonly 表名模式】LEFT JOIN（支持传 Entity 类或 static readonly TABLE_NAME 字符串）
+   * 6. 【无装饰器 / static readonly 表名模式】LEFT JOIN（支持传 Entity 类或 static readonly TABLE_NAME）
    */
   leftJoinTable(
-    entityOrTableName: EntityTarget<ObjectLiteral> | string,
+    entityOrTableName: JoinTarget,
     alias: string,
     condition: string,
-    parameters?: ObjectLiteral,
+    parameters?: Record<string, any>,
   ): this {
     this.assertValidIdentifier(alias);
     this.qb.leftJoin(entityOrTableName as any, alias, condition, parameters);
@@ -119,10 +116,10 @@ export class JoinSelectBuilder<T extends ObjectLiteral> {
    * 7. 【无装饰器 / static readonly 表名模式】INNER JOIN
    */
   innerJoinTable(
-    entityOrTableName: EntityTarget<ObjectLiteral> | string,
+    entityOrTableName: JoinTarget,
     alias: string,
     condition: string,
-    parameters?: ObjectLiteral,
+    parameters?: Record<string, any>,
   ): this {
     this.assertValidIdentifier(alias);
     this.qb.innerJoin(entityOrTableName as any, alias, condition, parameters);
@@ -134,14 +131,14 @@ export class JoinSelectBuilder<T extends ObjectLiteral> {
    */
   leftJoinMapOne(
     mapToProperty: string,
-    entity: EntityTarget<ObjectLiteral>,
+    entity: JoinTarget,
     alias: string,
     condition: string,
-    parameters?: ObjectLiteral,
+    parameters?: Record<string, any>,
   ): this {
     this.assertValidIdentifier(mapToProperty);
     this.assertValidIdentifier(alias);
-    this.qb.leftJoinAndMapOne(mapToProperty, entity, alias, condition, parameters);
+    this.qb.leftJoinAndMapOne(mapToProperty, entity as any, alias, condition, parameters);
     return this;
   }
 
@@ -150,14 +147,14 @@ export class JoinSelectBuilder<T extends ObjectLiteral> {
    */
   leftJoinMapMany(
     mapToProperty: string,
-    entity: EntityTarget<ObjectLiteral>,
+    entity: JoinTarget,
     alias: string,
     condition: string,
-    parameters?: ObjectLiteral,
+    parameters?: Record<string, any>,
   ): this {
     this.assertValidIdentifier(mapToProperty);
     this.assertValidIdentifier(alias);
-    this.qb.leftJoinAndMapMany(mapToProperty, entity, alias, condition, parameters);
+    this.qb.leftJoinAndMapMany(mapToProperty, entity as any, alias, condition, parameters);
     return this;
   }
 

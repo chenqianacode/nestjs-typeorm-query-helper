@@ -1,10 +1,20 @@
-import { Brackets, ObjectLiteral, SelectQueryBuilder, WhereExpressionBuilder } from 'typeorm';
+import { Brackets, SelectQueryBuilder } from 'typeorm';
 
-export class WhereBuilder<T extends ObjectLiteral> {
+/**
+ * 使用结构化接口代替版本敏感的 WhereExpressionBuilder / WhereExpression，
+ * 确保在 LaKeel Cloud 2.1.* 锁定的任意 TypeORM (0.2.x / 0.3.x) 版本下均零报错编译
+ */
+export interface WhereQueryable {
+  where(where: string | Brackets, parameters?: Record<string, any>): any;
+  andWhere(where: string | Brackets, parameters?: Record<string, any>): any;
+  orWhere(where: string | Brackets, parameters?: Record<string, any>): any;
+}
+
+export class WhereBuilder<T extends Record<string, any> = any> {
   private paramIndex = 0;
 
   constructor(
-    private readonly qb: SelectQueryBuilder<T> | WhereExpressionBuilder,
+    private readonly qb: SelectQueryBuilder<T> | WhereQueryable,
     private readonly prefix = 'p',
   ) {}
 
@@ -20,7 +30,7 @@ export class WhereBuilder<T extends ObjectLiteral> {
     return `${this.prefix}_${safeName}_${this.paramIndex++}`;
   }
 
-  /** 过滤 undefined / null / 空白字符串，但保留 0 和 false */
+  /** 过滤 undefined / null / 空白字符串，但保留数字 0 和布尔值 false */
   private hasValue(val: unknown): boolean {
     if (val === undefined || val === null) return false;
     if (typeof val === 'string' && val.trim() === '') return false;
@@ -75,7 +85,7 @@ export class WhereBuilder<T extends ObjectLiteral> {
     return this;
   }
 
-  /** 全模糊 LIKE %val% */
+  /** 全模糊 LIKE %val%（自动转义 % 和 _ 通配符） */
   like(column: string, val?: string): this {
     if (this.hasValue(val)) {
       const param = this.nextParam(column);
@@ -91,6 +101,26 @@ export class WhereBuilder<T extends ObjectLiteral> {
       const param = this.nextParam(column);
       const escaped = val!.trim().replace(/[%_]/g, '\\$&');
       this.qb.andWhere(`${column} LIKE :${param}`, { [param]: `${escaped}%` });
+    }
+    return this;
+  }
+
+  /** PostgreSQL 专用：大小写不敏感全模糊 ILIKE %val%（LaKeel Cloud PG 环境推荐） */
+  ilike(column: string, val?: string): this {
+    if (this.hasValue(val)) {
+      const param = this.nextParam(column);
+      const escaped = val!.trim().replace(/[%_]/g, '\\$&');
+      this.qb.andWhere(`${column} ILIKE :${param}`, { [param]: `%${escaped}%` });
+    }
+    return this;
+  }
+
+  /** PostgreSQL 专用：大小写不敏感右模糊 ILIKE val% */
+  ilikeRight(column: string, val?: string): this {
+    if (this.hasValue(val)) {
+      const param = this.nextParam(column);
+      const escaped = val!.trim().replace(/[%_]/g, '\\$&');
+      this.qb.andWhere(`${column} ILIKE :${param}`, { [param]: `${escaped}%` });
     }
     return this;
   }
@@ -128,20 +158,24 @@ export class WhereBuilder<T extends ObjectLiteral> {
     return this;
   }
 
-  /** 多字段 OR 关键字搜索：AND (col1 LIKE %kw% OR col2 LIKE %kw%) */
-  keyword(columns: string[], kw?: string): this {
+  /**
+   * 多字段 OR 关键字搜索：AND (col1 LIKE %kw% OR col2 LIKE %kw%)
+   * @param caseInsensitive 设为 true 时在 PostgreSQL 下使用 ILIKE
+   */
+  keyword(columns: string[], kw?: string, caseInsensitive = false): this {
     if (this.hasValue(kw) && columns.length > 0) {
       const param = this.nextParam('keyword');
       const escaped = `%${kw!.trim().replace(/[%_]/g, '\\$&')}%`;
+      const op = caseInsensitive ? 'ILIKE' : 'LIKE';
 
       this.qb.andWhere(
         new Brackets((subQb) => {
           columns.forEach((col, idx) => {
             this.assertValidColumn(col);
             if (idx === 0) {
-              subQb.where(`${col} LIKE :${param}`, { [param]: escaped });
+              subQb.where(`${col} ${op} :${param}`, { [param]: escaped });
             } else {
-              subQb.orWhere(`${col} LIKE :${param}`, { [param]: escaped });
+              subQb.orWhere(`${col} ${op} :${param}`, { [param]: escaped });
             }
           });
         }),
@@ -172,7 +206,7 @@ export class WhereBuilder<T extends ObjectLiteral> {
   rawWhen(
     condition: boolean | undefined | null,
     sql: string,
-    params?: ObjectLiteral,
+    params?: Record<string, any>,
   ): this {
     if (Boolean(condition)) {
       this.qb.andWhere(sql, params);

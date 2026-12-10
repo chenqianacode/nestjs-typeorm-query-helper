@@ -1,17 +1,29 @@
-import { ObjectLiteral, SelectQueryBuilder } from 'typeorm';
+import { SelectQueryBuilder } from 'typeorm';
 import { BasePageParam, SortType } from '../request/base-page.request';
 import { JoinSelectBuilder } from './join-select.builder';
 import { WhereBuilder } from './where.builder';
 
 export interface SortRule {
   key: string;          // 前端传入的 sortKey 名称，例如 'num'
-  column: string;       // 数据库真实查询别名+字段（引用 static readonly），例如 OrderRepository.col(OrderRepository.COL_NUM)
+  column: string;       // 带别名的真实字段常量，例如 QueryHelper.col(OrderRepository.ALIAS, OrderRepository.COL_NUM)
   defaultOrder: SortType;
 }
 
+/**
+ * 无侵入式组合查询助手（专为 LaKeel Cloud 2.1.* 等企业级底座设计）
+ * 设计原则：不通过自定义 BaseRepository 抢占继承位，不触碰框架底层的事务与多租户上下文，
+ * 仅对 Repository 已获取到的 SelectQueryBuilder (qb) 进行链式增强。
+ */
 export class QueryHelper {
+  /**
+   * 0. 零继承字段别名拼装工具（省去每个 Repository 重复编写 col 方法，同时不占用 extends 继承位）
+   */
+  static col(alias: string, column: string): string {
+    return `${alias}.${column}`;
+  }
+
   /** 1. 开启链式 SELECT & JOIN 构造 */
-  static joinSelect<T extends ObjectLiteral>(
+  static joinSelect<T extends Record<string, any>>(
     qb: SelectQueryBuilder<T>,
     rootAlias?: string,
   ): JoinSelectBuilder<T> {
@@ -19,7 +31,7 @@ export class QueryHelper {
   }
 
   /** 2. 开启链式动态 WHERE 构造 */
-  static where<T extends ObjectLiteral>(qb: SelectQueryBuilder<T>): WhereBuilder<T> {
+  static where<T extends Record<string, any>>(qb: SelectQueryBuilder<T>): WhereBuilder<T> {
     return new WhereBuilder(qb);
   }
 
@@ -28,7 +40,7 @@ export class QueryHelper {
    * 若前端传了合法的 sortKey + sortType，则将其置顶为第一排序项；
    * 默认规则列表中的其余字段保持原有顺序依次追加在后方（自动去重）。
    */
-  static applyPrioritySort<T extends ObjectLiteral>(
+  static applyPrioritySort<T extends Record<string, any>>(
     qb: SelectQueryBuilder<T>,
     param: BasePageParam,
     defaultRules: SortRule[],
@@ -73,10 +85,10 @@ export class QueryHelper {
   }
 
   /**
-   * 4. 平铺投影分页（最契合 static readonly 物理列名 + RepositoryVO 架构）
-   * 配合 selectColumnsAs / selectRaw 使用，直接返回 [RepositoryVo[], total]
+   * 4. 平铺投影分页（LaKeel Cloud + static readonly 物理列名 + RepositoryVO 首选模式）
+   * 配合 selectColumnsAs / selectRaw 使用，直接输出 [RepositoryVo[], total]
    */
-  static async paginateRaw<R = any, T extends ObjectLiteral = any>(
+  static async paginateRaw<R = any, T extends Record<string, any> = any>(
     qb: SelectQueryBuilder<T>,
     param: BasePageParam,
   ): Promise<[R[], number]> {
@@ -84,7 +96,7 @@ export class QueryHelper {
     const pageSize = Number(param.pageSize) > 0 ? Number(param.pageSize) : 20;
     const offset = (page - 1) * pageSize;
 
-    // 克隆并清空 ORDER BY 后统计总数，提升性能并避免部分数据库 COUNT + ORDER BY 报错
+    // 克隆并清空 ORDER BY 后统计总数：避免 PostgreSQL 下 COUNT(DISTINCT) 携带非聚合排序列报错，同时提升计数性能
     const total = await qb.clone().orderBy().getCount();
     const rawItems = await qb.offset(offset).limit(pageSize).getRawMany<R>();
 
@@ -92,9 +104,9 @@ export class QueryHelper {
   }
 
   /**
-   * 5. 实体映射安全分页（适用于 Entity 属性名查询 + 一对多关联，使用 skip/take + getManyAndCount）
+   * 5. 实体映射安全分页（适用于 Entity 驼峰属性查询 + 一对多关联，使用 skip/take + getManyAndCount）
    */
-  static async paginate<T extends ObjectLiteral>(
+  static async paginate<T extends Record<string, any>>(
     qb: SelectQueryBuilder<T>,
     param: BasePageParam,
   ): Promise<[T[], number]> {

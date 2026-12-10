@@ -1,7 +1,7 @@
 {
   "name": "nestjs-typeorm-query-helper",
-  "version": "1.1.0",
-  "description": "NestJS + TypeORM 公共分页、优先级置顶排序、链式 JOIN/SELECT/WHERE 与三层 VO 架构规范模板",
+  "version": "1.2.0",
+  "description": "面向 LaKeel Cloud (2.1.*) / NestJS + TypeORM + PostgreSQL 的无侵入式公共分页、优先级置顶排序、链式 JOIN/SELECT/WHERE 与三层 VO 架构规范模板",
   "private": false,
   "license": "MIT",
   "dependencies": {
