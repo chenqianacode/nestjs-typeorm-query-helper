@@ -20,10 +20,8 @@ export class OrderController {
   async getOrderPage(
     @Query() req: OrderQueryRequest,
   ): Promise<PageResponse<OrderResponse>> {
-    // 1. Request -> ServiceVO（屏蔽 HTTP 协议层装饰器，交给业务层编排）
     const pageResult = await this.orderService.getOrderPage({ ...req });
 
-    // 2. ServiceVO -> Response（组装对外前端契约）
     const items: OrderResponse[] = pageResult.items.map((vo) => ({
       id: vo.id,
       orderNo: vo.orderNo,
@@ -32,7 +30,7 @@ export class OrderController {
       status: vo.status,
       customerName: vo.customerName,
       shopName: vo.shopName,
-      createdAt: vo.createdAt,
+      createdAtStr: vo.createdAtStr,
     }));
 
     return new PageResponse(items, pageResult.total, pageResult.page, pageResult.pageSize);

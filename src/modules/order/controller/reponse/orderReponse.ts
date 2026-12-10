@@ -22,6 +22,6 @@ export class OrderResponse {
   @ApiPropertyOptional({ description: '店铺名称', example: '官方旗舰店' })
   shopName?: string;
 
-  @ApiProperty({ description: '创建时间', example: '2026-12-10T10:00:00.000Z' })
-  createdAt: Date;
+  @ApiProperty({ description: '格式化后的创建时间', example: '2026/12/10 10:00:00' })
+  createdAtStr: string;
 }

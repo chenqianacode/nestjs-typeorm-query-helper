@@ -1,7 +1,10 @@
 import { SelectQueryBuilder } from 'typeorm';
 import { BasePageParam, SortType } from '../request/base-page.request';
 import { JoinSelectBuilder } from './join-select.builder';
+import { DateFormat, SqlExpr } from './sql-expr.helper';
 import { WhereBuilder } from './where.builder';
+
+export { DateFormat, SqlExpr };
 
 export interface SortRule {
   key: string;          // 前端传入的 sortKey 名称，例如 'num'
@@ -13,6 +16,9 @@ export interface SortRule {
  * 无侵入式组合查询助手（精确适配 LaKeel Cloud 2.1.* + TypeORM 0.2.45 + PostgreSQL）
  */
 export class QueryHelper {
+  /** SELECT 基础 SQL 函数快捷入口（时间格式化、类型转换 CAST、空值兜底 COALESCE 等） */
+  static readonly expr = SqlExpr;
+
   /**
    * 0. 零继承字段别名拼装工具（省去每个 Repository 重复编写 col 方法，同时不占用 extends 继承位）
    */
@@ -88,9 +94,6 @@ export class QueryHelper {
 
   /**
    * 4. 平铺投影分页（LaKeel Cloud + TypeORM 0.2.45 + static readonly 物理列名 + RepositoryVO 首选模式）
-   * 针对 TypeORM 0.2.45 的两点关键适配：
-   *  - 0.2.45 的 qb.getCount() 内部 executeCountQuery 会自动 clone 并剥离 orderBy/limit/offset；
-   *  - 0.2.45 的 getRawMany() 不接受泛型参数（写 getRawMany<R>() 会报 TS2558），需通过 as R[] 断言返回。
    */
   static async paginateRaw<R = any, T = any>(
     qb: SelectQueryBuilder<T>,

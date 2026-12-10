@@ -13,24 +13,23 @@ export class OrderService implements IOrderService {
   ) {}
 
   async getOrderPage(vo: OrderQueryServiceVo): Promise<PageResult<OrderServiceVo>> {
-    // 1. 业务规则转换：ServiceVO -> RepositoryVO（如虚拟状态拆解、数据权限注入等在此完成）
     const repoQueryVo: OrderQueryRepositoryVo = {
       ...vo,
     };
 
-    // 2. 调用数据层执行多表查询与分页
     const [repoItems, total] = await this.orderRepository.findPage(repoQueryVo);
 
-    // 3. RepositoryVO -> ServiceVO（如需调其他微服务补齐字段、计算业务衍生属性，在此聚合）
+    // 由于 Repository 已通过 SqlExpr.toInt / toFloat / coalesce / formatDate 完成数据库层类型转换与格式化，
+    // Service 层拿到的直接就是干净准确的强类型数据
     const items: OrderServiceVo[] = repoItems.map((row) => ({
-      id: Number(row.id),
+      id: row.id,
       orderNo: row.orderNo,
-      num: Number(row.num),
-      amount: Number(row.amount),
-      status: Number(row.status),
-      customerName: row.customerName ?? '',
+      num: row.num,
+      amount: row.amount,
+      status: row.status,
+      customerName: row.customerName,
       shopName: row.shopName ?? undefined,
-      createdAt: row.createdAt,
+      createdAtStr: row.createdAtStr,
     }));
 
     return {

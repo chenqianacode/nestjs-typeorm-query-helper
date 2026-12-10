@@ -5,6 +5,9 @@ export class ShopEntity {
   @PrimaryGeneratedColumn({ name: 'id' })
   id: number;
 
+  @Column({ name: 'tenant_id' })
+  tenantId: string;
+
   @Column({ name: 'shop_name' })
   shopName: string;
 

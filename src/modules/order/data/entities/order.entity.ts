@@ -5,6 +5,9 @@ export class OrderEntity {
   @PrimaryGeneratedColumn({ name: 'id' })
   id: number;
 
+  @Column({ name: 'tenant_id' })
+  tenantId: string;
+
   @Column({ name: 'order_no', unique: true })
   orderNo: string;
 

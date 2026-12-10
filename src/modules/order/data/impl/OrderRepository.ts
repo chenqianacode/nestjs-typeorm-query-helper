@@ -1,7 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, SelectQueryBuilder } from 'typeorm';
-import { QueryHelper, SortRule } from '../../../../common/database/query.helper';
+import {
+  DateFormat,
+  QueryHelper,
+  SortRule,
+  SqlExpr,
+} from '../../../../common/database/query.helper';
 import { SortType } from '../../../../common/request/base-page.request';
 import { OrderEntity } from '../entities/order.entity';
 import { IOrderRepository } from '../IOrderRepository';
@@ -16,6 +21,7 @@ export class OrderRepository implements IOrderRepository {
   static readonly ALIAS = 'ord';
 
   static readonly COL_ID = 'id';
+  static readonly COL_TENANT_ID = 'tenant_id';
   static readonly COL_ORDER_NO = 'order_no';
   static readonly COL_CUSTOMER_ID = 'customer_id';
   static readonly COL_SHOP_ID = 'shop_id';
@@ -29,8 +35,6 @@ export class OrderRepository implements IOrderRepository {
   static readonly COL_CREATED_AT = 'created_at';
 
   // ==================== 2. 默认 5 项降序规则（全引用 static readonly + QueryHelper.col） ====================
-  // 若前端传 sortKey='num', sortType='desc'，
-  // 实际 SQL 排序自动重排为：ord.num DESC -> ord.priority DESC -> ord.amount DESC -> ord.status DESC -> ord.created_at DESC
   private static readonly DEFAULT_SORTS: SortRule[] = [
     {
       key: 'priority',
@@ -60,16 +64,11 @@ export class OrderRepository implements IOrderRepository {
   ];
 
   constructor(
-    // [LaKeel Cloud 2.1.* 接入点]：
-    // 若工程既有 Repository 继承了 @lakeel/* 框架基类或通过框架上下文服务获取 EntityManager / Repository，
-    // 请保留框架原生的继承与构造注入方式，不要自定义 BaseRepository 覆盖框架上下文！
+    // [LaKeel Cloud 2.1.* 接入点]：保留工程既有的框架基类继承或 Repository / EntityManager 注入方式
     @InjectRepository(OrderEntity)
     private readonly repo: Repository<OrderEntity>,
   ) {}
 
-  /**
-   * 统一从框架上下文获取 SelectQueryBuilder，确保保留 LaKeel Cloud 的事务传播与多租户 Schema 上下文
-   */
   private createOrderQB(): SelectQueryBuilder<OrderEntity> {
     return this.repo.createQueryBuilder(OrderRepository.ALIAS);
   }
@@ -83,31 +82,38 @@ export class OrderRepository implements IOrderRepository {
 
     const qb = this.createOrderQB();
 
-    // Step 1: SELECT & JOIN（PostgreSQL 自动双引号转义驼峰别名投影至 OrderRepositoryVo）
+    // Step 1: SELECT（含 SqlExpr 时间格式化、类型转换、空值兜底） & 多条件 JOIN
     QueryHelper.joinSelect(qb, O.ALIAS)
       .selectColumnsAs<OrderRepositoryVo>({
-        id: col(O.ALIAS, O.COL_ID),
+        id: SqlExpr.toInt(col(O.ALIAS, O.COL_ID)),
         orderNo: col(O.ALIAS, O.COL_ORDER_NO),
-        num: col(O.ALIAS, O.COL_NUM),
-        amount: col(O.ALIAS, O.COL_AMOUNT),
-        status: col(O.ALIAS, O.COL_STATUS),
-        createdAt: col(O.ALIAS, O.COL_CREATED_AT),
-        customerName: col(C.ALIAS, C.COL_NAME),
+        num: SqlExpr.toInt(col(O.ALIAS, O.COL_NUM)),
+        // PostgreSQL decimal/numeric 在 getRawMany 中默认返回 string，用 SqlExpr.toFloat 直接转为 number
+        amount: SqlExpr.toFloat(SqlExpr.coalesce(col(O.ALIAS, O.COL_AMOUNT), 0)),
+        status: SqlExpr.toInt(col(O.ALIAS, O.COL_STATUS)),
+        // 空值转空串兜底：COALESCE(cust.name, '')
+        customerName: SqlExpr.coalesce(col(C.ALIAS, C.COL_NAME), ''),
         shopName: col(S.ALIAS, S.COL_SHOP_NAME),
+        // 时间格式化：TO_CHAR(ord.created_at, 'YYYY/MM/DD HH24:MI:SS')
+        createdAtStr: SqlExpr.formatDate(
+          col(O.ALIAS, O.COL_CREATED_AT),
+          DateFormat.DATETIME_SLASH,
+        ),
       })
-      .leftJoinTable(
-        C.TABLE_NAME,
-        C.ALIAS,
-        `${col(C.ALIAS, C.COL_ID)} = ${col(O.ALIAS, O.COL_CUSTOMER_ID)}`,
-      )
-      .leftJoinTable(
-        S.TABLE_NAME,
-        S.ALIAS,
-        `${col(S.ALIAS, S.COL_ID)} = ${col(O.ALIAS, O.COL_SHOP_ID)} AND ${col(S.ALIAS, S.COL_IS_DELETED)} = :isDel`,
-        { isDel: 0 },
-      );
+      // 多条件 LEFT JOIN 1：主键匹配 + 多租户 ID 匹配 + 关联表未删除（自动生成唯一参数 :jp_cust_is_deleted_0）
+      .leftJoinTable(C.TABLE_NAME, C.ALIAS, (on) => {
+        on.eqCol(col(C.ALIAS, C.COL_ID), col(O.ALIAS, O.COL_CUSTOMER_ID))
+          .eqCol(col(C.ALIAS, C.COL_TENANT_ID), col(O.ALIAS, O.COL_TENANT_ID))
+          .eq(col(C.ALIAS, C.COL_IS_DELETED), 0);
+      })
+      // 多条件 LEFT JOIN 2：同样判断 is_deleted = 0，自动生成 :jp_shop_is_deleted_1，与上一张表绝不冲突！
+      .leftJoinTable(S.TABLE_NAME, S.ALIAS, (on) => {
+        on.eqCol(col(S.ALIAS, S.COL_ID), col(O.ALIAS, O.COL_SHOP_ID))
+          .eqCol(col(S.ALIAS, S.COL_TENANT_ID), col(O.ALIAS, O.COL_TENANT_ID))
+          .eq(col(S.ALIAS, S.COL_IS_DELETED), 0);
+      });
 
-    // Step 2: 动态 WHERE（支持 PostgreSQL 大小写不敏感 ilike、前置业务条件分支 when 与跨列原生比较 rawWhen）
+    // Step 2: 动态 WHERE（支持 PostgreSQL 大小写不敏感 ilike、前置条件分支 when 与跨列原生比较 rawWhen）
     QueryHelper.where(qb)
       .likeRight(col(O.ALIAS, O.COL_ORDER_NO), vo.orderNo)
       .ilike(col(C.ALIAS, C.COL_NAME), vo.customerName)

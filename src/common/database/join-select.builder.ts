@@ -1,9 +1,20 @@
 import { ObjectLiteral, SelectQueryBuilder } from 'typeorm';
+import { JoinOnBuilder } from './join-on.builder';
+import { SqlExpr } from './sql-expr.helper';
 
 /** 兼容 TypeORM 0.2.45 的实体类或物理表名类型 */
 export type JoinTarget = Function | string;
 
+/** SELECT 列支持纯字段常量字符串或 SqlExpr 函数表达式 */
+export type SelectColumnOrExpr = string | SqlExpr;
+
+/** JOIN ON 支持传统字符串条件，或支持多条件链式构造的 (on: JoinOnBuilder) => void 回调 */
+export type JoinConditionInput = string | ((on: JoinOnBuilder) => void);
+
 export class JoinSelectBuilder<T = any> {
+  /** 跨多个 JOIN 共享的参数自增序号，确保不同关联表绑定同名过滤字段时参数名绝不冲突 */
+  private joinParamIndex = 0;
+
   constructor(
     private readonly qb: SelectQueryBuilder<T>,
     private readonly rootAlias: string,
@@ -15,23 +26,46 @@ export class JoinSelectBuilder<T = any> {
     }
   }
 
+  private resolveSelectEntries(mapping: ObjectLiteral): string[] {
+    const selections: string[] = [];
+    for (const [voKey, colOrExpr] of Object.entries(mapping)) {
+      if (!colOrExpr) continue;
+      this.assertValidIdentifier(voKey);
+
+      let exprSql: string;
+      if (colOrExpr instanceof SqlExpr) {
+        exprSql = colOrExpr.toSql();
+      } else {
+        this.assertValidIdentifier(String(colOrExpr));
+        exprSql = String(colOrExpr);
+      }
+
+      const escapedAlias = this.qb.connection.driver.escape(voKey);
+      selections.push(`${exprSql} AS ${escapedAlias}`);
+    }
+    return selections;
+  }
+
+  private resolveJoinCondition(
+    conditionOrFactory?: JoinConditionInput,
+    parameters?: ObjectLiteral,
+  ): { condition?: string; parameters?: ObjectLiteral } {
+    if (typeof conditionOrFactory === 'function') {
+      const onBuilder = new JoinOnBuilder(() => this.joinParamIndex++);
+      conditionOrFactory(onBuilder);
+      return onBuilder.build();
+    }
+    return { condition: conditionOrFactory, parameters };
+  }
+
   /**
    * 1. 【LaKeel Cloud + PostgreSQL + TypeORM 0.2.45 推荐模式】
-   * 将多表字段安全投影为 RepositoryVO 属性别名。
-   * 注意：TypeORM 0.2.45 中 qb.escape 不是 public 方法，必须通过 qb.connection.driver.escape(voKey) 转义
-   * （PostgreSQL 下自动生成 AS "orderNo"，防止未加引号别名被折叠为全小写 orderno）
+   * 将多表物理列或 SqlExpr 函数表达式（时间格式化、CAST 类型转换、COALESCE 等）投影为 RepositoryVO 属性别名
    */
   selectColumnsAs<Vo = ObjectLiteral>(
-    mapping: { [K in keyof Vo]?: string },
+    mapping: { [K in keyof Vo]?: SelectColumnOrExpr },
   ): this {
-    const selections: string[] = [];
-    for (const [voKey, sqlCol] of Object.entries(mapping as ObjectLiteral)) {
-      if (!sqlCol) continue;
-      this.assertValidIdentifier(voKey);
-      this.assertValidIdentifier(sqlCol);
-      const escapedAlias = this.qb.connection.driver.escape(voKey);
-      selections.push(`${sqlCol} AS ${escapedAlias}`);
-    }
+    const selections = this.resolveSelectEntries(mapping as ObjectLiteral);
     if (selections.length > 0) {
       this.qb.select(selections);
     }
@@ -39,7 +73,20 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 2. 自定义原生投影表达式（支持 COALESCE / SUM / COUNT 等函数，PostgreSQL 驼峰别名请加双引号 AS "xxx"）
+   * 2. 增量追加投影列（常配合 joinWhen 按需动态连表时追加关联表计算列）
+   */
+  addSelectColumnsAs<Vo = ObjectLiteral>(
+    mapping: { [K in keyof Vo]?: SelectColumnOrExpr },
+  ): this {
+    const selections = this.resolveSelectEntries(mapping as ObjectLiteral);
+    if (selections.length > 0) {
+      this.qb.addSelect(selections);
+    }
+    return this;
+  }
+
+  /**
+   * 3. 自定义原生投影表达式数组
    */
   selectRaw(selections: string[]): this {
     if (selections.length > 0) {
@@ -49,7 +96,7 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 3. 实体映射模式：主表按需查部分属性（务必包含主表主键如 'id'）
+   * 4. 实体映射模式：主表按需查部分属性（务必包含主表主键如 'id'）
    */
   selectRoot(fields: string[]): this {
     if (fields.length > 0) {
@@ -61,18 +108,19 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 4. 有 @ManyToOne / @OneToMany 装饰器：LEFT JOIN 并只取关联表指定字段（务必包含关联表主键如 'id'）
+   * 5. 有 @ManyToOne / @OneToMany 装饰器：LEFT JOIN 并只取关联表指定字段（支持多条件 on 回调）
    */
   leftJoinFields(
     relation: string,
     alias: string,
     fields: string[],
-    condition?: string,
+    condition?: JoinConditionInput,
     parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(relation);
     this.assertValidIdentifier(alias);
-    this.qb.leftJoin(relation, alias, condition, parameters);
+    const resolved = this.resolveJoinCondition(condition, parameters);
+    this.qb.leftJoin(relation, alias, resolved.condition, resolved.parameters);
     if (fields.length > 0) {
       fields.forEach((f) => this.assertValidIdentifier(f));
       this.qb.addSelect(fields.map((f) => `${alias}.${f}`));
@@ -81,18 +129,19 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 5. 有装饰器：INNER JOIN 并只取关联表指定字段
+   * 6. 有装饰器：INNER JOIN 并只取关联表指定字段（支持多条件 on 回调）
    */
   innerJoinFields(
     relation: string,
     alias: string,
     fields: string[],
-    condition?: string,
+    condition?: JoinConditionInput,
     parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(relation);
     this.assertValidIdentifier(alias);
-    this.qb.innerJoin(relation, alias, condition, parameters);
+    const resolved = this.resolveJoinCondition(condition, parameters);
+    this.qb.innerJoin(relation, alias, resolved.condition, resolved.parameters);
     if (fields.length > 0) {
       fields.forEach((f) => this.assertValidIdentifier(f));
       this.qb.addSelect(fields.map((f) => `${alias}.${f}`));
@@ -101,67 +150,84 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 6. 【无装饰器 / static readonly 表名模式】LEFT JOIN（支持传 Entity 类或 static readonly TABLE_NAME）
+   * 7. 【无装饰器 / static readonly 表名模式】LEFT JOIN
+   * 支持单字符串条件，或使用 (on) => on.eqCol(...).eqCol(...).eq(...) 构建多关联条件！
    */
   leftJoinTable(
     entityOrTableName: JoinTarget,
     alias: string,
-    condition: string,
+    condition: JoinConditionInput,
     parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(alias);
-    this.qb.leftJoin(entityOrTableName as any, alias, condition, parameters);
+    const resolved = this.resolveJoinCondition(condition, parameters);
+    this.qb.leftJoin(entityOrTableName as any, alias, resolved.condition, resolved.parameters);
     return this;
   }
 
   /**
-   * 7. 【无装饰器 / static readonly 表名模式】INNER JOIN
+   * 8. 【无装饰器 / static readonly 表名模式】INNER JOIN（支持多条件 on 回调）
    */
   innerJoinTable(
     entityOrTableName: JoinTarget,
     alias: string,
-    condition: string,
+    condition: JoinConditionInput,
     parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(alias);
-    this.qb.innerJoin(entityOrTableName as any, alias, condition, parameters);
+    const resolved = this.resolveJoinCondition(condition, parameters);
+    this.qb.innerJoin(entityOrTableName as any, alias, resolved.condition, resolved.parameters);
     return this;
   }
 
   /**
-   * 8. 【无装饰器实体映射】多对一 / 一对一：手写 ON 条件并将关联实体映射到主表属性
+   * 9. 【无装饰器实体映射】多对一 / 一对一：手写 ON 条件（支持多条件 on 回调）并将关联实体映射到主表属性
    */
   leftJoinMapOne(
     mapToProperty: string,
     entity: JoinTarget,
     alias: string,
-    condition: string,
+    condition: JoinConditionInput,
     parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(mapToProperty);
     this.assertValidIdentifier(alias);
-    this.qb.leftJoinAndMapOne(mapToProperty, entity as any, alias, condition, parameters);
+    const resolved = this.resolveJoinCondition(condition, parameters);
+    this.qb.leftJoinAndMapOne(
+      mapToProperty,
+      entity as any,
+      alias,
+      resolved.condition!,
+      resolved.parameters,
+    );
     return this;
   }
 
   /**
-   * 9. 【无装饰器实体映射】一对多：手写 ON 条件并将关联实体数组映射到主表属性
+   * 10. 【无装饰器实体映射】一对多：手写 ON 条件（支持多条件 on 回调）并将关联实体数组映射到主表属性
    */
   leftJoinMapMany(
     mapToProperty: string,
     entity: JoinTarget,
     alias: string,
-    condition: string,
+    condition: JoinConditionInput,
     parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(mapToProperty);
     this.assertValidIdentifier(alias);
-    this.qb.leftJoinAndMapMany(mapToProperty, entity as any, alias, condition, parameters);
+    const resolved = this.resolveJoinCondition(condition, parameters);
+    this.qb.leftJoinAndMapMany(
+      mapToProperty,
+      entity as any,
+      alias,
+      resolved.condition!,
+      resolved.parameters,
+    );
     return this;
   }
 
   /**
-   * 10. 按需动态 JOIN（性能优化）：只有满足前置条件时才执行连表
+   * 11. 按需动态 JOIN（性能优化）：只有满足前置条件时才执行连表
    */
   joinWhen(
     condition: boolean | undefined | null,
