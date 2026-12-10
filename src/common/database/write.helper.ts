@@ -10,14 +10,9 @@ export type WritePartialEntity<T> = {
 };
 
 /**
- * 无侵入式安全增删改构造器（适配 LaKeel Cloud 2.1.* + TypeORM 0.2.45 + PostgreSQL）
- * 核心特性：
- *  1. 兼容框架事务上下文（支持默认 repo 或显式传入事务 EntityManager）；
- *  2. 强制非空 WHERE 铁闸保护（防止因入参 undefined 导致全表误 UPDATE / 全表误 DELETE 线上事故）；
- *  3. 自动剔除值为 undefined 的字段（保留 null/0/false/''），避免 UpdateValuesMissingError 崩溃；
- *  4. 批量插入自动按 chunkSize 分片，避免突破 PostgreSQL 单条 SQL 65535 个绑定参数上限。
+ * 写操作执行器（由 WriteHelper.from 创建）
  */
-export class WriteBuilder<TEntity extends ObjectLiteral> {
+export class WriteExecutor<TEntity extends ObjectLiteral> {
   constructor(
     private readonly repo: Repository<TEntity>,
     private readonly manager?: EntityManager,
@@ -35,7 +30,7 @@ export class WriteBuilder<TEntity extends ObjectLiteral> {
 
   private assertValidIdentifier(name: string): void {
     if (!/^[a-zA-Z0-9_]+$/.test(name)) {
-      throw new Error(`Invalid SQL column name in WriteBuilder: ${name}`);
+      throw new Error(`Invalid SQL column name in WriteHelper: ${name}`);
     }
   }
 
@@ -54,7 +49,7 @@ export class WriteBuilder<TEntity extends ObjectLiteral> {
   private assertHasWhere(qb: QueryBuilder<any>, actionName: string): void {
     if (!qb.expressionMap.wheres || qb.expressionMap.wheres.length === 0) {
       throw new Error(
-        `[WriteBuilder] Unsafe ${actionName} blocked: at least one valid WHERE condition is required.`,
+        `[WriteHelper] Unsafe ${actionName} blocked: at least one valid WHERE condition is required.`,
       );
     }
   }
@@ -103,9 +98,6 @@ export class WriteBuilder<TEntity extends ObjectLiteral> {
 
   /**
    * PostgreSQL 冲突更新（INSERT ... ON CONFLICT (...) DO UPDATE SET ...）
-   * @param rows 单条或多条待写入实体属性对象
-   * @param conflictColumns 唯一约束冲突物理列名数组（使用 static readonly 常量，如 [O.COL_TENANT_ID, O.COL_ORDER_NO]）
-   * @param overwriteColumns 冲突时需要覆盖更新的物理列名数组（如 [O.COL_AMOUNT, O.COL_STATUS]）
    */
   async upsertByConflict(
     rows: WritePartialEntity<TEntity> | Array<WritePartialEntity<TEntity>>,
@@ -131,8 +123,7 @@ export class WriteBuilder<TEntity extends ObjectLiteral> {
 
   /**
    * 按动态条件安全更新（自动忽略 undefined 属性；若无有效更新列则直接返回 0；若无有效 WHERE 条件则抛错阻断）
-   * 注意：Update/Delete 的 WHERE 中不带表别名，直接传 static readonly 物理列名（如 O.COL_ID, O.COL_TENANT_ID）
-   * @returns 受影响的行数 affected（可用于乐观锁判断：affected === 0 代表数据不存在或并发版本已变更）
+   * 注意：UPDATE/DELETE 的 WHERE 中不带表别名，直接传 static readonly 物理列名（如 O.COL_ID, O.COL_TENANT_ID）
    */
   async updateWhere(
     data: WritePartialEntity<TEntity>,
@@ -162,11 +153,6 @@ export class WriteBuilder<TEntity extends ObjectLiteral> {
 
   /**
    * 原子自增 / 自减更新（防高并发读写覆盖，如库存扣减、发货数量累加、版本号 +1）
-   * @param entityProperty Entity 上的驼峰属性名（如 'shippedNum'）
-   * @param physicalColumn 数据库物理列名（使用 static readonly 常量，如 O.COL_SHIPPED_NUM）
-   * @param delta 变化量（正数为增加，负数为扣减，如 -1）
-   * @param whereFn WHERE 条件回调（可配合条件防超卖，如 w.lte(...)）
-   * @param extraSet 可选同时更新的其他属性（如状态或更新时间）
    */
   async incrementWhere(
     entityProperty: keyof TEntity & string,
@@ -192,7 +178,6 @@ export class WriteBuilder<TEntity extends ObjectLiteral> {
 
   /**
    * 逻辑软删除（企业级项目推荐：更新软删标记与审计字段，强制校验 WHERE 非空）
-   * 示例：.softDeleteWhere({ isDeleted: 1 }, (w) => w.eq(S.COL_TENANT_ID, tenantId).eq(S.COL_ID, id))
    */
   async softDeleteWhere(
     softDeletePatch: WritePartialEntity<TEntity>,
@@ -214,5 +199,18 @@ export class WriteBuilder<TEntity extends ObjectLiteral> {
 
     const result = await deleteQb.execute();
     return result.affected ?? 0;
+  }
+}
+
+/**
+ * 独立的无侵入式安全写操作助手（与只读的 QueryHelper 职责分离，遵循单一职责 / CQRS 原则）
+ * 用法：WriteHelper.from(this.repo, manager).insertOne(...) / .updateWhere(...) / .softDeleteWhere(...)
+ */
+export class WriteHelper {
+  static from<TEntity extends ObjectLiteral>(
+    repo: Repository<TEntity>,
+    manager?: EntityManager,
+  ): WriteExecutor<TEntity> {
+    return new WriteExecutor<TEntity>(repo, manager);
   }
 }

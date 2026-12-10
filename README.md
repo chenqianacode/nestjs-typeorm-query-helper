@@ -15,8 +15,8 @@
 
 ## 一、 核心架构设计与避坑总览
 
-1. **零继承无侵入组合模式（完美兼容 `LaKeel Cloud 2.1.*`）**
-   - 不自建 `BaseRepository` 抢占 TS 单继承位，不绕过 `LaKeel Cloud` 的请求级事务传播与多租户上下文，所有读写能力均通过 `QueryHelper` 对 `SelectQueryBuilder` / `Repository` 进行组合增强。
+1. **零继承无侵入读写分离组合模式（完美兼容 `LaKeel Cloud 2.1.*`）**
+   - 不自建 `BaseRepository` 抢占 TS 单继承位，不绕过 `LaKeel Cloud` 的请求级事务传播与多租户上下文；严格区分只读查询助手 **`QueryHelper`** 与独立写操作助手 **`WriteHelper`**（遵循单一职责 / CQRS 原则）。
 2. **`SELECT` 基础函数与集計表达式 (`SqlExpr`)**
    - **时间格式化 & 类型转换**：`formatDate` (`TO_CHAR`)、`toInt` / `toFloat` / `toText` (`CAST`，解决 PostgreSQL `pg` 驱动在 `getRawMany` 中把 `BIGINT` / `DECIMAL` / `COUNT` / `SUM` 返回为 JS `string` 的痛点)、`coalesce`、`concatWs`、`round`。
    - **单表/多表集計函数**：`countInt`、`sumInt`、`sumFloat`、`avgFloat`、`stringAgg`，以及**一条 SQL 同时统计多种状态指标**的条件集计函数 `countIntWhen`、`sumFloatWhen`、`sumIntWhen`。
@@ -26,7 +26,7 @@
    - **⚠️ 多表一对多集计防翻倍铁律**：当主表需同时关联多张一对多子表（如订单明细表 + 支付流水表）做 `SUM/COUNT` 时，直接连表会产生笛卡尔积导致金额翻倍；应使用 `leftJoinSubQuery` 先在子查询内按外键 `GROUP BY` 预集计，再 `1:1` 连回主表。
 4. **`GROUP BY + HAVING` 集计分页 (`GroupHavingBuilder` + `paginateRaw`)**
    - `QueryHelper.groupBy(qb).fields(...).havingGte(...)` 链式管理分组与集计过滤；`applyPrioritySort` 原生支持按集计表达式（如 `SqlExpr.sumFloat(...)`）置顶排序；`paginateRaw` 自动检测 `groupBys` 并复用同一 `queryRunner` 精准计算分组总页数。
-5. **安全增删改铁闸 (`WriteBuilder` via `QueryHelper.write(this.repo, manager)`)**
+5. **独立安全增删改助手 (`WriteHelper` via `WriteHelper.from(this.repo, manager)`)**
    - **强制非空 `WHERE` 铁闸**：所有 `updateWhere` / `incrementWhere` / `softDeleteWhere` / `deleteWhere` 在执行前强制校验至少存在一个有效 `WHERE` 条件，若入参全为 `undefined` 则直接抛错阻断，**彻底杜绝全表误更新、全表误删除事故**。
    - **局部更新防崩溃**：自动剔除值为 `undefined` 的属性（保留显式置空的 `null` 以及 `0`、`false`、`''`），若无有效更新列则直接返回 `0`，彻底消灭 TypeORM `UpdateValuesMissingError`。
    - **PostgreSQL 高性能写入**：`insertOne` 利用 `RETURNING *` 一次拿回自增主键；`insertBatch` 默认按 500 条自动分片，防止突破 PG 单条 SQL **65,535 个绑定参数**硬限制；`upsertByConflict` 封装 `ON CONFLICT DO UPDATE`；`incrementWhere` 支持并发安全的原子自增/扣减。
@@ -50,8 +50,8 @@ src/
 │       ├── join-select.builder.ts               # 链式 SELECT 投影、多表 JOIN 与子查询预集计 (leftJoinSubQuery)
 │       ├── where.builder.ts                     # 链式动态 WHERE 构造器 (eq/like/ilike/between/when/rawWhen)
 │       ├── group-having.builder.ts              # 链式 GROUP BY 分组与 HAVING 集计过滤构造器
-│       ├── write.builder.ts                     # 安全增删改构造器 (insertOne/insertBatch/upsert/updateWhere/increment/softDelete)
-│       └── query.helper.ts                      # 统一入口 (col/joinSelect/where/groupBy/write/applyPrioritySort/paginateRaw)
+│       ├── query.helper.ts                      # 纯只读查询与集計入口 (col/joinSelect/where/groupBy/applyPrioritySort/paginateRaw)
+│       └── write.helper.ts                      # 独立安全增删改入口 (insertOne/insertBatch/upsert/updateWhere/increment/softDelete)
 └── modules/order/                               # 完整三层 VO 参考模块（含列表、单表集计、多表集计、增删改）
     ├── OrderModule.ts
     ├── controller/
@@ -164,13 +164,13 @@ QueryHelper.joinSelect(qb, O.ALIAS)
   );
 ```
 
-### 场景 4：安全新增、修改、原子扣减与软/硬删除 (`QueryHelper.write`)
+### 场景 4：安全新增、修改、原子扣减与软/硬删除 (`WriteHelper.from`)
 
 > **注意**：`UPDATE` 与 `DELETE` 语句在 SQL 中不带主表别名，因此 `whereFn` 中直接传 `O.COL_ID`、`O.COL_TENANT_ID` 等物理列名常量（无需包 `QueryHelper.col`）。
 
 ```typescript
 // 1. 单条新增（RETURNING * 直接拿回生成主键）
-const entity = await QueryHelper.write(this.repo, manager).insertOne({
+const entity = await WriteHelper.from(this.repo, manager).insertOne({
   tenantId: vo.tenantId,
   orderNo: vo.orderNo,
   num: vo.num,
@@ -179,17 +179,17 @@ const entity = await QueryHelper.write(this.repo, manager).insertOne({
 });
 
 // 2. 大批量新增（自动按 500 条分片，防 PG 65535 参数上限报错）
-await QueryHelper.write(this.repo, manager).insertBatch(rows, 500);
+await WriteHelper.from(this.repo, manager).insertBatch(rows, 500);
 
 // 3. PostgreSQL Upsert（冲突更新 ON CONFLICT DO UPDATE）
-await QueryHelper.write(this.repo, manager).upsertByConflict(
+await WriteHelper.from(this.repo, manager).upsertByConflict(
   rows,
   [O.COL_TENANT_ID, O.COL_ORDER_NO], // 唯一冲突列
   [O.COL_AMOUNT, O.COL_STATUS],      // 冲突时覆盖更新的列
 );
 
 // 4. 安全局部更新（自动忽略 undefined 属性；若 WHERE 为空则抛异常阻断全表误改）
-const affected = await QueryHelper.write(this.repo, manager).updateWhere(
+const affected = await WriteHelper.from(this.repo, manager).updateWhere(
   {
     amount: vo.amount,      // 若为 undefined 自动跳过不更新
     refundTime: null,       // 显式传 null 会正常将数据库列置为 NULL
@@ -199,7 +199,7 @@ const affected = await QueryHelper.write(this.repo, manager).updateWhere(
 );
 
 // 5. 并发安全原子自增 / 扣减（如累加发货数，并在 WHERE 中防并发超发）
-const incAffected = await QueryHelper.write(this.repo, manager).incrementWhere(
+const incAffected = await WriteHelper.from(this.repo, manager).incrementWhere(
   'shippedNum',
   O.COL_SHIPPED_NUM,
   deltaNum,
@@ -210,12 +210,12 @@ const incAffected = await QueryHelper.write(this.repo, manager).incrementWhere(
 );
 
 // 6. 逻辑软删除 & 物理硬删除（均内置非空 WHERE 铁闸防全表误删）
-await QueryHelper.write(this.repo, manager).softDeleteWhere(
+await WriteHelper.from(this.repo, manager).softDeleteWhere(
   { isDeleted: 1, updatedAt: new Date() },
   (w) => w.eq(O.COL_TENANT_ID, tenantId).eq(O.COL_ID, id),
 );
 
-await QueryHelper.write(this.repo, manager).deleteWhere(
+await WriteHelper.from(this.repo, manager).deleteWhere(
   (w) => w.eq(O.COL_TENANT_ID, tenantId).eq(O.COL_ID, id),
 );
 ```
@@ -230,7 +230,7 @@ await QueryHelper.write(this.repo, manager).deleteWhere(
   - [join-select.builder.ts](./src/common/database/join-select.builder.ts)
   - [where.builder.ts](./src/common/database/where.builder.ts)
   - [group-having.builder.ts](./src/common/database/group-having.builder.ts)
-  - [write.builder.ts](./src/common/database/write.builder.ts)
   - [query.helper.ts](./src/common/database/query.helper.ts)
+  - [write.helper.ts](./src/common/database/write.helper.ts)
 - Swagger 泛型分页与公共基类：[src/common/decorators/api-paginated-response.decorator.ts](./src/common/decorators/api-paginated-response.decorator.ts)、[src/common/request/base-page.request.ts](./src/common/request/base-page.request.ts)、[src/common/response/page.response.ts](./src/common/response/page.response.ts)
 - 完整三层业务模块示例：[src/modules/order/](./src/modules/order/)

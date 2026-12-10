@@ -7,6 +7,7 @@ import {
   SortRule,
   SqlExpr,
 } from '../../../../common/database/query.helper';
+import { WriteHelper } from '../../../../common/database/write.helper';
 import { SortType } from '../../../../common/request/base-page.request';
 import { OrderEntity } from '../entities/order.entity';
 import { IOrderRepository } from '../IOrderRepository';
@@ -280,7 +281,7 @@ export class OrderRepository implements IOrderRepository {
     vo: CreateOrderRepositoryVo,
     manager?: EntityManager,
   ): Promise<number> {
-    const inserted = await QueryHelper.write(this.repo, manager).insertOne({
+    const inserted = await WriteHelper.from(this.repo, manager).insertOne({
       tenantId: vo.tenantId,
       orderNo: vo.orderNo,
       customerId: vo.customerId,
@@ -310,7 +311,7 @@ export class OrderRepository implements IOrderRepository {
       isDeleted: 0,
     }));
     // 自动按每批 500 条分片写入，防止触发 PostgreSQL 65535 绑定参数上限
-    return QueryHelper.write(this.repo, manager).insertBatch(rows, 500);
+    return WriteHelper.from(this.repo, manager).insertBatch(rows, 500);
   }
 
   async updateById(
@@ -321,7 +322,7 @@ export class OrderRepository implements IOrderRepository {
   ): Promise<number> {
     const O = OrderRepository;
     // updateWhere 自动剔除 vo 中值为 undefined 的属性；注意 UPDATE 的 WHERE 中直接传物理列名（无表别名）
-    return QueryHelper.write(this.repo, manager).updateWhere(
+    return WriteHelper.from(this.repo, manager).updateWhere(
       {
         priority: vo.priority,
         num: vo.num,
@@ -347,7 +348,7 @@ export class OrderRepository implements IOrderRepository {
   ): Promise<number> {
     const O = OrderRepository;
     // 原子更新 shipped_num = shipped_num + :delta，同时在 WHERE 中校验 shipped_num + delta <= num 防并发超发
-    return QueryHelper.write(this.repo, manager).incrementWhere(
+    return WriteHelper.from(this.repo, manager).incrementWhere(
       'shippedNum',
       O.COL_SHIPPED_NUM,
       deltaNum,
@@ -371,7 +372,7 @@ export class OrderRepository implements IOrderRepository {
     manager?: EntityManager,
   ): Promise<number> {
     const O = OrderRepository;
-    return QueryHelper.write(this.repo, manager).softDeleteWhere(
+    return WriteHelper.from(this.repo, manager).softDeleteWhere(
       { isDeleted: 1, updatedAt: new Date() },
       (w) => {
         w.eq(O.COL_TENANT_ID, tenantId)
@@ -387,7 +388,7 @@ export class OrderRepository implements IOrderRepository {
     manager?: EntityManager,
   ): Promise<number> {
     const O = OrderRepository;
-    return QueryHelper.write(this.repo, manager).deleteWhere((w) => {
+    return WriteHelper.from(this.repo, manager).deleteWhere((w) => {
       w.eq(O.COL_TENANT_ID, tenantId).eq(O.COL_ID, id);
     });
   }

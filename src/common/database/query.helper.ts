@@ -1,12 +1,11 @@
-import { EntityManager, ObjectLiteral, Repository, SelectQueryBuilder } from 'typeorm';
+import { SelectQueryBuilder } from 'typeorm';
 import { BasePageParam, SortType } from '../request/base-page.request';
 import { GroupHavingBuilder } from './group-having.builder';
 import { JoinSelectBuilder } from './join-select.builder';
 import { DateFormat, SqlExpr } from './sql-expr.helper';
 import { WhereBuilder } from './where.builder';
-import { WriteBuilder, WritePartialEntity } from './write.builder';
 
-export { DateFormat, SqlExpr, WritePartialEntity };
+export { DateFormat, SqlExpr };
 
 export interface SortRule {
   key: string;                    // 前端传入的 sortKey 名称，例如 'num' 或集计列 'totalAmount'
@@ -15,7 +14,8 @@ export interface SortRule {
 }
 
 /**
- * 无侵入式组合查询、集計（聚合）与增删改助手（精确适配 LaKeel Cloud 2.1.* + TypeORM 0.2.45 + PostgreSQL）
+ * 纯粹的无侵入式只读查询与集計（聚合）助手（精确适配 LaKeel Cloud 2.1.* + TypeORM 0.2.45 + PostgreSQL）
+ * 写操作（新增/修改/删除）请使用独立的 WriteHelper，保持读写职责严格分离。
  */
 export class QueryHelper {
   /** SELECT 基础函数与集计表达式快捷入口 */
@@ -49,16 +49,8 @@ export class QueryHelper {
     return new GroupHavingBuilder(qb);
   }
 
-  /** 4. 开启安全增删改构造（支持传入事务 EntityManager，内置非空 WHERE 铁闸与 PG 分片批量写入） */
-  static write<TEntity extends ObjectLiteral>(
-    repo: Repository<TEntity>,
-    manager?: EntityManager,
-  ): WriteBuilder<TEntity> {
-    return new WriteBuilder<TEntity>(repo, manager);
-  }
-
   /**
-   * 5. 优先级置顶重排（支持普通列与集计函数列 SqlExpr 参与排序）：
+   * 4. 优先级置顶重排（支持普通列与集计函数列 SqlExpr 参与排序）：
    * 若前端传了合法的 sortKey + sortType，则将其置顶为第一排序项；
    * 默认规则列表中的其余字段保持原有顺序依次追加在后方（自动去重）。
    */
@@ -110,7 +102,7 @@ export class QueryHelper {
   }
 
   /**
-   * 6. 获取单行平铺结果（常用于全表无 GROUP BY 单表/多表总计栏，解决 TypeORM 0.2.45 getRawOne 无泛型问题）
+   * 5. 获取单行平铺结果（常用于全表无 GROUP BY 单表/多表总计栏，解决 TypeORM 0.2.45 getRawOne 无泛型问题）
    */
   static async getRawOne<R = any, T = any>(
     qb: SelectQueryBuilder<T>,
@@ -120,7 +112,7 @@ export class QueryHelper {
   }
 
   /**
-   * 7. 获取不分页的多行平铺结果（常用于固定维度的报表集计，如按状态统计）
+   * 6. 获取不分页的多行平铺结果（常用于固定维度的报表集计，如按状态统计）
    */
   static async getRawMany<R = any, T = any>(
     qb: SelectQueryBuilder<T>,
@@ -129,10 +121,7 @@ export class QueryHelper {
   }
 
   /**
-   * 8. 平铺投影分页（自动兼容普通多表列表分页 & 带 GROUP BY + HAVING 的分组集计分页！）
-   *  - 无 GROUP BY 时：走 TypeORM 0.2.45 原生 qb.getCount()；
-   *  - 有 GROUP BY 时：0.2.45 原生 getCount() 会丢失分组导致总数错误，此处自动克隆并复用当前 qb.queryRunner
-   *    通过子查询 SELECT COUNT(*) FROM (<grouped_query>) 精准统计分组后的总组数（100% 保留框架事务与多租户上下文）。
+   * 7. 平铺投影分页（自动兼容普通多表列表分页 & 带 GROUP BY + HAVING 的分组集计分页！）
    */
   static async paginateRaw<R = any, T = any>(
     qb: SelectQueryBuilder<T>,
@@ -153,8 +142,6 @@ export class QueryHelper {
       subQb.offset(undefined);
       subQb.limit(undefined);
 
-      // TypeORM 0.2.45 在 PostgreSQL 下 getQuery() 已编译为 $1, $2 位置占位符，
-      // 必须使用 getQueryAndParameters() 取出位置参数数组并在同一 queryRunner / connection 上执行
       const [subSql, subParams] = subQb.getQueryAndParameters();
       const countSql = `SELECT COUNT(*) AS "cnt" FROM (${subSql}) "grp_cnt"`;
       const countRows = qb.queryRunner
@@ -172,7 +159,7 @@ export class QueryHelper {
   }
 
   /**
-   * 9. 实体映射安全分页（适用于 Entity 驼峰属性查询 + 一对多关联，使用 skip/take + getManyAndCount）
+   * 8. 实体映射安全分页（适用于 Entity 驼峰属性查询 + 一对多关联，使用 skip/take + getManyAndCount）
    */
   static async paginate<T = any>(
     qb: SelectQueryBuilder<T>,
