@@ -1,26 +1,33 @@
-# LaKeel Cloud (2.1.*) / NestJS + TypeORM 公共分页、动态查询与三层 VO 实现规范
+# LaKeel Cloud (2.1.*) / NestJS + TypeORM (0.2.45) 公共分页、动态查询与三层 VO 实现规范
 
 > **给内部 AI 助手的指令（Prompt）：**
-> 当前工程基于 **`LaKeel Cloud (2.1.*)` + `NestJS` + `TypeORM` + `PostgreSQL`**。在编写或改造代码前，请先扫描当前工程中任意一个既有业务模块，确认并**原样沿用**工程现有的 `@lakeel/*` 底座用法（包括：`RepositoryImpl` 的框架基类继承或 `SelectQueryBuilder` 获取方式、事务与日志装饰器、框架异常类、`@Inject` Token 命名规则）。
+> 当前工程基于 **`LaKeel Cloud (2.1.*)` + `NestJS` + `TypeORM 0.2.45` + `PostgreSQL`**。在编写或改造代码前，请先扫描当前工程中任意一个既有业务模块，确认并**原样沿用**工程现有的 `@lakeel/*` 底座用法（包括：`RepositoryImpl` 的框架基类继承或 `SelectQueryBuilder` 获取方式、事务与日志装饰器、框架异常类、`@Inject` Token 命名规则）。
 >
-> 在此基础上，严格按本规范落地公共查询组件（`src/common/`）与分层代码：
-> 1. **禁止自建 `BaseRepository` 继承基类**（避免与 `LaKeel Cloud` 框架基类产生单继承冲突，或绕过框架的多租户 Schema / 事务上下文），一律采用 `QueryHelper` **无侵入式组合模式**（将框架获取到的 `qb` 传入 `QueryHelper`）。
-> 2. 严格保持 `Controller (Request/Response + Swagger) -> Service (IService + ServiceVO) -> Data (IRepository + RepositoryVO + static readonly 物理表/字段常量)` 的单向依赖结构。
-> 3. 使用 `QueryHelper` 四步流水线实现：**多表 `JOIN` 与字段别名投影 (`joinSelect`) -> 动态条件与分支 (`where`) -> 指定字段置顶+默认多字段顺延排序 (`applyPrioritySort`) -> 平铺分页 (`paginateRaw`)**。
+> **⚠️ TypeORM `0.2.45` 版本强约束（严禁生成 `0.3.x` 专属语法！）：**
+> 1. **禁止使用 `DataSource`**（`0.3.x` 新增）：一律沿用工程既有的 `Connection` / `Repository` / 框架封装获取连接；
+> 2. **禁止给 `getRawMany()` / `getRawOne()` 传泛型参数**（`0.2.45` 写 `getRawMany<Vo>()` 会报 `TS2558: Expected 0 type arguments`），必须写成 `(await qb.getRawMany()) as Vo[]`；
+> 3. **禁止调用 `qb.escape()` 与 `qb.alias`**（`0.2.45` 中非 public / 不存在），转义标识符必须走 `qb.connection.driver.escape(name)`，主表别名走 `qb.expressionMap.mainAlias?.name`；
+> 4. **禁止调用无参 `qb.orderBy()`**（`0.2.45` 签名要求至少 1 个参数；且 `qb.getCount()` 内部 `executeCountQuery` 已自动 `clone` 并剥离 `orderBy/limit/offset`，直接 `await qb.getCount()` 即可）。
+>
+> 在此基础上，严格按本规范落地公共查询组件（`src/common/`）与三层 VO 分层代码：
+> - **禁止自建 `BaseRepository` 继承基类**（避免与 `LaKeel Cloud` 框架基类产生单继承冲突或绕过多租户/事务上下文），采用 `QueryHelper` **无侵入式组合模式**；
+> - 保持 `Controller (Request/Response + Swagger) -> Service (IService + ServiceVO) -> Data (IRepository + RepositoryVO + static readonly 物理表/字段常量)` 单向依赖结构；
+> - 使用 `QueryHelper` 四步流水线：**`joinSelect` -> `where` -> `applyPrioritySort`（传参置顶 + 其余默认项顺延） -> `paginateRaw`**。
 
 ---
 
-## 一、 为什么针对 `LaKeel Cloud 2.1.*` 采用“无侵入组合模式”？
+## 一、 为什么针对 `LaKeel Cloud 2.1.*` + `TypeORM 0.2.45` 采用“无侵入组合模式”？
 
 1. **保护框架事务传播与多租户上下文（不自建 `BaseRepository`）**
    - `LaKeel Cloud 2.1.*` 内部接管了请求级事务传播（Transaction）、多租户 Schema 隔离与日志追踪，工程内的 `RepositoryImpl` 通常已继承框架基类或通过框架封装方法获取 `EntityManager` / `SelectQueryBuilder`。
    - TypeScript 仅支持单继承（`extends`）。`QueryHelper` 采用**纯组合设计**（`QueryHelper.col`、`QueryHelper.joinSelect(qb)`、`QueryHelper.where(qb)`），不抢占 `extends` 继承位，直接增强框架生成的 `qb`，100% 保留框架原生事务与多租户能力。
-2. **兼容框架锁定的任意 TypeORM 版本（`0.2.x` / `0.3.x` 通用）**
-   - 工具类内部剥离了版本敏感的 TypeORM 内部类型（如 `WhereExpressionBuilder` / `WhereExpression`、`repo.target` 等），全部采用结构化接口约束，放入 `LaKeel Cloud 2.1.*` 工程零类型报错。
+2. **精确对齐 `TypeORM 0.2.45` 类型签名**
+   - `JoinSelectBuilder.selectColumnsAs` 使用 `0.2.45` 原生 `this.qb.connection.driver.escape(voKey)` 转义别名；
+   - `QueryHelper.paginateRaw` 使用 `0.2.45` 原生 `qb.getCount()` + `(await qb.offset().limit().getRawMany()) as R[]`；
+   - `QueryHelper.joinSelect` 使用 `qb.expressionMap.mainAlias?.name` 回退解析主表别名，在 `TypeORM 0.2.45` 下 100% 零编译警告。
 3. **针对 PostgreSQL 深度适配**
-   - **驼峰别名防小写折叠**：PostgreSQL 会将未加双引号的 `AS orderNo` 自动折叠为全小写 `orderno`，导致 `RepositoryVO` 丢字段。`JoinSelectBuilder.selectColumnsAs` 内部调用 `qb.escape(voKey)` 自动输出 `AS "orderNo"`。
+   - **驼峰别名防小写折叠**：PostgreSQL 会将未加双引号的 `AS orderNo` 自动折叠为全小写 `orderno`，导致 `RepositoryVO` 丢字段。`selectColumnsAs` 通过驱动转义在 PG 下自动生成 `AS "orderNo"`。
    - **大小写不敏感模糊检索**：`WhereBuilder` 原生提供 PostgreSQL 专用的 `ilike`、`ilikeRight` 以及 `keyword(..., true)`，并自动转义输入中的 `%` 与 `_` 通配符。
-   - **安全高效计数**：`paginateRaw` 在统计总数时先执行 `qb.clone().orderBy().getCount()`，避免 PostgreSQL 在 `COUNT(DISTINCT ...)` 时因携带关联表 `ORDER BY` 列报错，同时省去无意义的排序开销。
 
 ---
 
@@ -37,9 +44,9 @@ src/
 │   ├── response/
 │   │   └── page.response.ts                     # PageResult<T> 纯接口 + PageResponse<T>(Swagger)
 │   └── database/
-│       ├── join-select.builder.ts               # 链式 SELECT 字段投影与动态 JOIN 构造器
+│       ├── join-select.builder.ts               # 链式 SELECT 字段投影与动态 JOIN 构造器 (0.2.45 适配)
 │       ├── where.builder.ts                     # 链式动态 WHERE 构造器 (eq/like/ilike/between/when/rawWhen)
-│       └── query.helper.ts                      # 零继承 col 拼接、优先级置顶重排、双模式安全分页
+│       └── query.helper.ts                      # 零继承 col 拼接、优先级置顶重排、双模式安全分页 (0.2.45 适配)
 └── modules/order/                               # 业务模块示例（按实际模块替换）
     ├── OrderModule.ts
     ├── controller/
@@ -83,9 +90,9 @@ src/
 完整源码可直接复制对应文件：
 1. **Swagger 泛型分页装饰器**：[src/common/decorators/api-paginated-response.decorator.ts](./src/common/decorators/api-paginated-response.decorator.ts)
 2. **公共分页入参与响应基类**：[src/common/request/base-page.request.ts](./src/common/request/base-page.request.ts) & [src/common/response/page.response.ts](./src/common/response/page.response.ts)
-3. **链式 `SELECT & JOIN` 构造器**：[src/common/database/join-select.builder.ts](./src/common/database/join-select.builder.ts)
-4. **链式动态 `WHERE` 构造器**：[src/common/database/where.builder.ts](./src/common/database/where.builder.ts)
-5. **统一查询、置顶排序与分页助手**：[src/common/database/query.helper.ts](./src/common/database/query.helper.ts)
+3. **链式 `SELECT & JOIN` 构造器 (`TypeORM 0.2.45`)**：[src/common/database/join-select.builder.ts](./src/common/database/join-select.builder.ts)
+4. **链式动态 `WHERE` 构造器 (`TypeORM 0.2.45`)**：[src/common/database/where.builder.ts](./src/common/database/where.builder.ts)
+5. **统一查询、置顶排序与分页助手 (`TypeORM 0.2.45`)**：[src/common/database/query.helper.ts](./src/common/database/query.helper.ts)
 
 ---
 
@@ -142,7 +149,7 @@ export class OrderRepository implements IOrderRepository {
 
     const qb = this.createOrderQB();
 
-    // Step 1: SELECT & JOIN（PostgreSQL 自动双引号转义驼峰别名投影至 OrderRepositoryVo）
+    // Step 1: SELECT & JOIN（内部走 qb.connection.driver.escape 自动双引号转义驼峰别名投影至 OrderRepositoryVo）
     QueryHelper.joinSelect(qb, O.ALIAS)
       .selectColumnsAs<OrderRepositoryVo>({
         id: col(O.ALIAS, O.COL_ID),

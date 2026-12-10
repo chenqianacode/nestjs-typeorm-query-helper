@@ -1,8 +1,7 @@
 import { Brackets, SelectQueryBuilder } from 'typeorm';
 
 /**
- * 使用结构化接口代替版本敏感的 WhereExpressionBuilder / WhereExpression，
- * 确保在 LaKeel Cloud 2.1.* 锁定的任意 TypeORM (0.2.x / 0.3.x) 版本下均零报错编译
+ * 适配 TypeORM 0.2.45 SelectQueryBuilder 与 WhereExpressionBuilder
  */
 export interface WhereQueryable {
   where(where: string | Brackets, parameters?: Record<string, any>): any;
@@ -10,7 +9,7 @@ export interface WhereQueryable {
   orWhere(where: string | Brackets, parameters?: Record<string, any>): any;
 }
 
-export class WhereBuilder<T extends Record<string, any> = any> {
+export class WhereBuilder<T = any> {
   private paramIndex = 0;
 
   constructor(

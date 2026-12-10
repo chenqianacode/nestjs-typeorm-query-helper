@@ -10,9 +10,7 @@ export interface SortRule {
 }
 
 /**
- * 无侵入式组合查询助手（专为 LaKeel Cloud 2.1.* 等企业级底座设计）
- * 设计原则：不通过自定义 BaseRepository 抢占继承位，不触碰框架底层的事务与多租户上下文，
- * 仅对 Repository 已获取到的 SelectQueryBuilder (qb) 进行链式增强。
+ * 无侵入式组合查询助手（精确适配 LaKeel Cloud 2.1.* + TypeORM 0.2.45 + PostgreSQL）
  */
 export class QueryHelper {
   /**
@@ -22,16 +20,20 @@ export class QueryHelper {
     return `${alias}.${column}`;
   }
 
-  /** 1. 开启链式 SELECT & JOIN 构造 */
-  static joinSelect<T extends Record<string, any>>(
+  /**
+   * 1. 开启链式 SELECT & JOIN 构造
+   * 注意：TypeORM 0.2.45 没有 qb.alias getter，主别名存放在 qb.expressionMap.mainAlias.name
+   */
+  static joinSelect<T = any>(
     qb: SelectQueryBuilder<T>,
     rootAlias?: string,
   ): JoinSelectBuilder<T> {
-    return new JoinSelectBuilder(qb, rootAlias ?? qb.alias);
+    const resolvedAlias = rootAlias ?? qb.expressionMap.mainAlias?.name ?? '';
+    return new JoinSelectBuilder(qb, resolvedAlias);
   }
 
   /** 2. 开启链式动态 WHERE 构造 */
-  static where<T extends Record<string, any>>(qb: SelectQueryBuilder<T>): WhereBuilder<T> {
+  static where<T = any>(qb: SelectQueryBuilder<T>): WhereBuilder<T> {
     return new WhereBuilder(qb);
   }
 
@@ -40,7 +42,7 @@ export class QueryHelper {
    * 若前端传了合法的 sortKey + sortType，则将其置顶为第一排序项；
    * 默认规则列表中的其余字段保持原有顺序依次追加在后方（自动去重）。
    */
-  static applyPrioritySort<T extends Record<string, any>>(
+  static applyPrioritySort<T = any>(
     qb: SelectQueryBuilder<T>,
     param: BasePageParam,
     defaultRules: SortRule[],
@@ -85,10 +87,12 @@ export class QueryHelper {
   }
 
   /**
-   * 4. 平铺投影分页（LaKeel Cloud + static readonly 物理列名 + RepositoryVO 首选模式）
-   * 配合 selectColumnsAs / selectRaw 使用，直接输出 [RepositoryVo[], total]
+   * 4. 平铺投影分页（LaKeel Cloud + TypeORM 0.2.45 + static readonly 物理列名 + RepositoryVO 首选模式）
+   * 针对 TypeORM 0.2.45 的两点关键适配：
+   *  - 0.2.45 的 qb.getCount() 内部 executeCountQuery 会自动 clone 并剥离 orderBy/limit/offset；
+   *  - 0.2.45 的 getRawMany() 不接受泛型参数（写 getRawMany<R>() 会报 TS2558），需通过 as R[] 断言返回。
    */
-  static async paginateRaw<R = any, T extends Record<string, any> = any>(
+  static async paginateRaw<R = any, T = any>(
     qb: SelectQueryBuilder<T>,
     param: BasePageParam,
   ): Promise<[R[], number]> {
@@ -96,9 +100,8 @@ export class QueryHelper {
     const pageSize = Number(param.pageSize) > 0 ? Number(param.pageSize) : 20;
     const offset = (page - 1) * pageSize;
 
-    // 克隆并清空 ORDER BY 后统计总数：避免 PostgreSQL 下 COUNT(DISTINCT) 携带非聚合排序列报错，同时提升计数性能
-    const total = await qb.clone().orderBy().getCount();
-    const rawItems = await qb.offset(offset).limit(pageSize).getRawMany<R>();
+    const total = await qb.getCount();
+    const rawItems = (await qb.offset(offset).limit(pageSize).getRawMany()) as R[];
 
     return [rawItems, total];
   }
@@ -106,7 +109,7 @@ export class QueryHelper {
   /**
    * 5. 实体映射安全分页（适用于 Entity 驼峰属性查询 + 一对多关联，使用 skip/take + getManyAndCount）
    */
-  static async paginate<T extends Record<string, any>>(
+  static async paginate<T = any>(
     qb: SelectQueryBuilder<T>,
     param: BasePageParam,
   ): Promise<[T[], number]> {

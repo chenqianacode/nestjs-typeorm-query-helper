@@ -1,9 +1,9 @@
 import { SelectQueryBuilder } from 'typeorm';
 
-/** 兼容 TypeORM 0.2.x 与 0.3.x 的实体类或物理表名类型 */
+/** 兼容 TypeORM 0.2.45 的实体类或物理表名类型 */
 export type JoinTarget = Function | string;
 
-export class JoinSelectBuilder<T extends Record<string, any> = any> {
+export class JoinSelectBuilder<T = any> {
   constructor(
     private readonly qb: SelectQueryBuilder<T>,
     private readonly rootAlias: string,
@@ -16,9 +16,10 @@ export class JoinSelectBuilder<T extends Record<string, any> = any> {
   }
 
   /**
-   * 1. 【LaKeel Cloud + PostgreSQL 推荐模式：配合 static readonly 字段常量 + paginateRaw】
+   * 1. 【LaKeel Cloud + PostgreSQL + TypeORM 0.2.45 推荐模式】
    * 将多表字段安全投影为 RepositoryVO 属性别名。
-   * 内部调用 qb.escape(voKey)（PostgreSQL 下自动生成 AS "orderNo"，防止未加引号别名被折叠为全小写 orderno）
+   * 注意：TypeORM 0.2.45 中 qb.escape 不是 public 方法，必须通过 qb.connection.driver.escape(voKey) 转义
+   * （PostgreSQL 下自动生成 AS "orderNo"，防止未加引号别名被折叠为全小写 orderno）
    */
   selectColumnsAs<Vo extends Record<string, any> = Record<string, any>>(
     mapping: { [K in keyof Vo]?: string },
@@ -28,7 +29,8 @@ export class JoinSelectBuilder<T extends Record<string, any> = any> {
       if (!sqlCol) continue;
       this.assertValidIdentifier(voKey);
       this.assertValidIdentifier(sqlCol);
-      selections.push(`${sqlCol} AS ${this.qb.escape(voKey)}`);
+      const escapedAlias = this.qb.connection.driver.escape(voKey);
+      selections.push(`${sqlCol} AS ${escapedAlias}`);
     }
     if (selections.length > 0) {
       this.qb.select(selections);
