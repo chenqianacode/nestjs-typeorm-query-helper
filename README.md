@@ -1,33 +1,35 @@
-# LaKeel Cloud (2.1.*) / NestJS + TypeORM (0.2.45) 公共分页、动态查询与三层 VO 实现规范
+# LaKeel Cloud (2.1.*) / NestJS + TypeORM (0.2.45) 公共分页、动态查询、集計与增删改完整实现规范
 
 > **给内部 AI 助手的指令（Prompt）：**
-> 当前工程基于 **`LaKeel Cloud (2.1.*)` + `NestJS` + `TypeORM 0.2.45` + `PostgreSQL`**。在编写或改造代码前，请先扫描当前工程中任意一个既有业务模块，确认并**原样沿用**工程现有的 `@lakeel/*` 底座用法（包括：`RepositoryImpl` 的框架基类继承或 `SelectQueryBuilder` 获取方式、事务与日志装饰器、框架异常类、`@Inject` Token 命名规则）。
+> 当前工程基于 **`LaKeel Cloud (2.1.*)` + `NestJS` + `TypeORM 0.2.45` + `PostgreSQL`**。在编写或改造代码前，请先扫描当前工程中任意一个既有业务模块，确认并**原样沿用**工程现有的 `@lakeel/*` 底座用法（包括：`RepositoryImpl` 的框架基类继承或 `SelectQueryBuilder` 获取方式、事务与日志装饰器、框架异常类、`@Inject` Token 命名规则、多租户 ID 获取方式）。
 >
 > **⚠️ TypeORM `0.2.45` 版本强约束（严禁生成 `0.3.x` 专属语法！）：**
 > 1. **禁止使用 `DataSource`**（`0.3.x` 新增）：一律沿用工程既有的 `Connection` / `Repository` / 框架封装获取连接；
-> 2. **禁止给 `getRawMany()` / `getRawOne()` 传泛型参数**（`0.2.45` 写 `getRawMany<Vo>()` 会报 `TS2558: Expected 0 type arguments`），必须写成 `(await qb.getRawMany()) as Vo[]`；
-> 3. **禁止调用 `qb.escape()` 与 `qb.alias`**（`0.2.45` 中非 public / 不存在），转义标识符必须走 `qb.connection.driver.escape(name)`，主表别名走 `qb.expressionMap.mainAlias?.name`；
-> 4. **禁止调用无参 `qb.orderBy()`**（`0.2.45` 签名要求至少 1 个参数；且 `qb.getCount()` 内部 `executeCountQuery` 已自动 `clone` 并剥离 `orderBy/limit/offset`，直接 `await qb.getCount()` 即可）。
+> 2. **禁止给 `getRawMany()` / `getRawOne()` 传泛型参数**（`0.2.45` 写 `getRawMany<Vo>()` 会报 `TS2558: Expected 0 type arguments`），必须使用 `QueryHelper.getRawMany<Vo>(qb)` / `QueryHelper.getRawOne<Vo>(qb)` 或 `as Vo[]` 断言；
+> 3. **禁止调用 `qb.escape()`、`qb.alias` 与 `repo.target`**（`0.2.45` 中非 public 或不存在），转义标识符必须走 `qb.connection.driver.escape(name)`，主表别名走 `qb.expressionMap.mainAlias?.name`，实体目标走 `repo.metadata.target`；
+> 4. **禁止对带 `GROUP BY` 的查询直接调 `qb.getCount()`**（`0.2.45` 会剥离分组导致总数错误），统一调用 `QueryHelper.paginateRaw`（内部已针对 `GROUP BY` 自动采用 `getQueryAndParameters()` 子查询精准统计分组总条数）。
 >
-> 在此基础上，严格按本规范落地公共查询组件（`src/common/`）与三层 VO 分层代码：
-> - **禁止自建 `BaseRepository` 继承基类**（避免与 `LaKeel Cloud` 框架基类产生单继承冲突或绕过多租户/事务上下文），采用 `QueryHelper` **无侵入式组合模式**；
-> - 保持 `Controller (Request/Response + Swagger) -> Service (IService + ServiceVO) -> Data (IRepository + RepositoryVO + static readonly 物理表/字段常量)` 单向依赖结构；
-> - 使用 `QueryHelper` 四步流水线：**`joinSelect`（含 `SqlExpr` 基础函数与 `JoinOnBuilder` 多条件连表） -> `where` -> `applyPrioritySort`（传参置顶 + 其余默认项顺延） -> `paginateRaw`**。
+> 在此基础上，严格按本规范落地公共数据库组件（`src/common/`）与三层 VO（`Request/Response -> ServiceVO -> RepositoryVO`）分层业务代码。
 
 ---
 
-## 一、 核心设计亮点与避坑机制
+## 一、 核心架构设计与避坑总览
 
-1. **保护 `LaKeel Cloud 2.1.*` 框架上下文（零继承组合模式）**
-   - 不自建 `BaseRepository` 抢占 `extends` 单继承位，不触碰框架的多租户 Schema 与事务传播机制，仅对框架产出的 `SelectQueryBuilder` (`qb`) 做无侵入链式增强。
-2. **`SELECT` 基础函数表达式 (`SqlExpr`) —— 解决 PostgreSQL `getRawMany` 两大痛点**
-   - **时间格式化 (`SqlExpr.formatDate`)**：内置 `DateFormat.DATETIME` (`YYYY-MM-DD HH24:MI:SS`)、`DateFormat.DATETIME_SLASH` (`YYYY/MM/DD HH24:MI:SS`)、`DateFormat.DATE_SLASH` (`YYYY/MM/DD`) 等常用模板，基于 `TO_CHAR` 输出格式化时间字符串，支持可选时区转换。
-   - **类型转换 (`SqlExpr.toInt` / `toFloat` / `toText` / `toBoolean` / `cast`)**：PostgreSQL 的 `pg` 驱动在 `getRawMany()` 中默认把 `BIGINT`、`DECIMAL / NUMERIC`、`COUNT` 返回为 JS `string`（例如金额 `"299.00"`）。在 `selectColumnsAs` 中包一层 `SqlExpr.toFloat(...)` 或 `SqlExpr.toInt(...)`，数据库侧直接 `CAST` 为标准数值，上层无需反复手动 `Number(...)`！
-   - **空值兜底与函数嵌套 (`SqlExpr.coalesce` / `coalesceCols` / `concatWs` / `round`)**：支持函数自由嵌套，如 `SqlExpr.toFloat(SqlExpr.coalesce(col(O.ALIAS, O.COL_AMOUNT), 0))`，同时严格校验内部字段标识符与类型白名单，杜绝 SQL 注入。
-3. **多条件 `JOIN ON` 链式构造器 (`JoinOnBuilder`)**
-   - **多关联键 + 关联表过滤一站式组装**：支持 `(on) => on.eqCol(...).eqCol(...).compareCol(...).eq(...).in(...).when(...).orGroup(...)` 回调语法，轻松应对“主外键匹配 + 多租户 `tenant_id` 匹配 + 有效期区间匹配 + 软删除 `is_deleted = 0`”。
-   - **跨多个 `JOIN` 自动防参数名冲突**：当同一查询 `LEFT JOIN` 三张表且每张表都在 `ON` 中判断 `is_deleted = 0` 时，内部共享自增序号自动生成 `:jp_cust_is_deleted_0`、`:jp_shop_is_deleted_1`，绝不互相覆盖参数！
-   - **⚠️ `LEFT JOIN` 黄金铁律**：被 `LEFT JOIN` 关联表的固定过滤条件（如 `shop.is_deleted = 0`、多语言字典 `dict.lang = 'ja'`）**必须写在 `ON` 回调 (`on.eq(...)`) 里，绝不能写在 `QueryHelper.where(qb)` 里**！否则一旦右表无匹配记录，`WHERE` 会把左表主数据一并过滤掉，导致 `LEFT JOIN` 退化成 `INNER JOIN`。
+1. **零继承无侵入组合模式（完美兼容 `LaKeel Cloud 2.1.*`）**
+   - 不自建 `BaseRepository` 抢占 TS 单继承位，不绕过 `LaKeel Cloud` 的请求级事务传播与多租户上下文，所有读写能力均通过 `QueryHelper` 对 `SelectQueryBuilder` / `Repository` 进行组合增强。
+2. **`SELECT` 基础函数与集計表达式 (`SqlExpr`)**
+   - **时间格式化 & 类型转换**：`formatDate` (`TO_CHAR`)、`toInt` / `toFloat` / `toText` (`CAST`，解决 PostgreSQL `pg` 驱动在 `getRawMany` 中把 `BIGINT` / `DECIMAL` / `COUNT` / `SUM` 返回为 JS `string` 的痛点)、`coalesce`、`concatWs`、`round`。
+   - **单表/多表集計函数**：`countInt`、`sumInt`、`sumFloat`、`avgFloat`、`stringAgg`，以及**一条 SQL 同时统计多种状态指标**的条件集计函数 `countIntWhen`、`sumFloatWhen`、`sumIntWhen`。
+3. **多条件 `JOIN ON` (`JoinOnBuilder`) 与防笛卡尔积预集计 (`leftJoinSubQuery`)**
+   - 支持 `(on) => on.eqCol(...).eqCol(...).compareCol(...).eq(...).in(...).when(...).orGroup(...)` 组装多关联键与关联表软删除过滤，跨多个 `JOIN` 自动生成唯一参数名（`:jp_xxx_0`、`:jp_xxx_1`）防冲突。
+   - **⚠️ `LEFT JOIN` 黄金铁律**：右表的固定过滤条件（如 `shop.is_deleted = 0`）必须写在 `ON` 回调 (`on.eq`) 中，严禁写在 `WHERE` 中，否则右表无记录时左表数据会被误删。
+   - **⚠️ 多表一对多集计防翻倍铁律**：当主表需同时关联多张一对多子表（如订单明细表 + 支付流水表）做 `SUM/COUNT` 时，直接连表会产生笛卡尔积导致金额翻倍；应使用 `leftJoinSubQuery` 先在子查询内按外键 `GROUP BY` 预集计，再 `1:1` 连回主表。
+4. **`GROUP BY + HAVING` 集计分页 (`GroupHavingBuilder` + `paginateRaw`)**
+   - `QueryHelper.groupBy(qb).fields(...).havingGte(...)` 链式管理分组与集计过滤；`applyPrioritySort` 原生支持按集计表达式（如 `SqlExpr.sumFloat(...)`）置顶排序；`paginateRaw` 自动检测 `groupBys` 并复用同一 `queryRunner` 精准计算分组总页数。
+5. **安全增删改铁闸 (`WriteBuilder` via `QueryHelper.write(this.repo, manager)`)**
+   - **强制非空 `WHERE` 铁闸**：所有 `updateWhere` / `incrementWhere` / `softDeleteWhere` / `deleteWhere` 在执行前强制校验至少存在一个有效 `WHERE` 条件，若入参全为 `undefined` 则直接抛错阻断，**彻底杜绝全表误更新、全表误删除事故**。
+   - **局部更新防崩溃**：自动剔除值为 `undefined` 的属性（保留显式置空的 `null` 以及 `0`、`false`、`''`），若无有效更新列则直接返回 `0`，彻底消灭 TypeORM `UpdateValuesMissingError`。
+   - **PostgreSQL 高性能写入**：`insertOne` 利用 `RETURNING *` 一次拿回自增主键；`insertBatch` 默认按 500 条自动分片，防止突破 PG 单条 SQL **65,535 个绑定参数**硬限制；`upsertByConflict` 封装 `ON CONFLICT DO UPDATE`；`incrementWhere` 支持并发安全的原子自增/扣减。
 
 ---
 
@@ -43,146 +45,192 @@ src/
 │   ├── response/
 │   │   └── page.response.ts                     # PageResult<T> 纯接口 + PageResponse<T>(Swagger)
 │   └── database/
-│       ├── sql-expr.helper.ts                   # SELECT 基础函数 (formatDate/toInt/toFloat/coalesce/concatWs/round)
+│       ├── sql-expr.helper.ts                   # SELECT 基础函数与集計函数 (formatDate/toFloat/sumFloat/countIntWhen...)
 │       ├── join-on.builder.ts                   # 多条件 JOIN ON 链式构造器 (eqCol/compareCol/eq/in/when/orGroup)
-│       ├── join-select.builder.ts               # 链式 SELECT 字段投影与动态 JOIN 构造器 (0.2.45 适配)
+│       ├── join-select.builder.ts               # 链式 SELECT 投影、多表 JOIN 与子查询预集计 (leftJoinSubQuery)
 │       ├── where.builder.ts                     # 链式动态 WHERE 构造器 (eq/like/ilike/between/when/rawWhen)
-│       └── query.helper.ts                      # 零继承 col 拼接、优先级置顶重排、双模式安全分页 (0.2.45 适配)
-└── modules/order/                               # 业务模块示例（按实际模块替换）
+│       ├── group-having.builder.ts              # 链式 GROUP BY 分组与 HAVING 集计过滤构造器
+│       ├── write.builder.ts                     # 安全增删改构造器 (insertOne/insertBatch/upsert/updateWhere/increment/softDelete)
+│       └── query.helper.ts                      # 统一入口 (col/joinSelect/where/groupBy/write/applyPrioritySort/paginateRaw)
+└── modules/order/                               # 完整三层 VO 参考模块（含列表、单表集计、多表集计、增删改）
     ├── OrderModule.ts
     ├── controller/
     │   ├── OrderController.ts
-    │   ├── request/
-    │   │   └── orderRequest.ts
-    │   └── reponse/
-    │       └── orderReponse.ts
+    │   ├── request/orderRequest.ts
+    │   └── reponse/orderReponse.ts
     ├── service/
     │   ├── IOrderService.ts
-    │   ├── servicevo/
-    │   │   └── order.service-vo.ts
-    │   └── impl/
-    │       └── OrderService.ts
+    │   ├── servicevo/order.service-vo.ts
+    │   └── impl/OrderService.ts
     └── data/
-        ├── entities/
-        │   ├── order.entity.ts
-        │   ├── customer.entity.ts
-        │   └── shop.entity.ts
-        ├── repositoryvo/
-        │   └── order.repository-vo.ts
+        ├── entities/ (order.entity.ts, customer.entity.ts, shop.entity.ts)
+        ├── repositoryvo/order.repository-vo.ts
         ├── IOrderRepository.ts
-        └── impl/
-            ├── OrderRepository.ts
-            ├── CustomerRepository.ts
-            └── ShopRepository.ts
+        └── impl/ (OrderRepository.ts, CustomerRepository.ts, ShopRepository.ts)
 ```
 
 ---
 
-## 三、 核心公共组件速查
+## 三、 全场景代码速查手册
 
-### 1. `SqlExpr` 常用 `SELECT` 函数速查表 ([src/common/database/sql-expr.helper.ts](./src/common/database/sql-expr.helper.ts))
-
-| 场景 | 调用写法 | 生成的 PostgreSQL 表达式 |
-| :--- | :--- | :--- |
-| **日期时间格式化** | `SqlExpr.formatDate(col(O.ALIAS, O.COL_CREATED_AT), DateFormat.DATETIME_SLASH)` | `TO_CHAR(ord.created_at, 'YYYY/MM/DD HH24:MI:SS')` |
-| **带时区时间格式化** | `SqlExpr.formatDate(col(O.ALIAS, O.COL_CREATED_AT), DateFormat.DATE, 'Asia/Tokyo')` | `TO_CHAR(ord.created_at AT TIME ZONE 'Asia/Tokyo', 'YYYY-MM-DD')` |
-| **转整数 (`number`)** | `SqlExpr.toInt(col(O.ALIAS, O.COL_NUM))` | `CAST(ord.num AS INTEGER)` |
-| **转浮点数 (`number`)** | `SqlExpr.toFloat(col(O.ALIAS, O.COL_AMOUNT))` | `CAST(ord.amount AS DOUBLE PRECISION)` |
-| **转文本 (`string`)** | `SqlExpr.toText(col(O.ALIAS, O.COL_STATUS))` | `CAST(ord.status AS TEXT)` |
-| **空值默认值兜底** | `SqlExpr.coalesce(col(C.ALIAS, C.COL_NAME), '')` | `COALESCE(cust.name, '')` |
-| **函数嵌套组合** | `SqlExpr.toFloat(SqlExpr.coalesce(col(O.ALIAS, O.COL_AMOUNT), 0))` | `CAST(COALESCE(ord.amount, 0) AS DOUBLE PRECISION)` |
-| **多列非空顺次取值** | `SqlExpr.coalesceCols(col(C.ALIAS, 'nickname'), col(C.ALIAS, C.COL_NAME))` | `COALESCE(cust.nickname, cust.name)` |
-| **多列安全拼接** | `SqlExpr.concatWs(' - ', col(S.ALIAS, S.COL_SHOP_NAME), col(O.ALIAS, O.COL_ORDER_NO))` | `CONCAT_WS(' - ', shop.shop_name, ord.order_no)` |
-| **四舍五入保留小数** | `SqlExpr.round(col(O.ALIAS, O.COL_AMOUNT), 2)` | `ROUND(CAST(ord.amount AS NUMERIC), 2)` |
-| **自定义复杂表达式** | `SqlExpr.raw("CASE WHEN ord.status = 1 THEN 'PAID' ELSE 'OTHER' END")` | `CASE WHEN ord.status = 1 THEN 'PAID' ELSE 'OTHER' END` |
-
-### 2. `JoinOnBuilder` 多条件连表速查 ([src/common/database/join-on.builder.ts](./src/common/database/join-on.builder.ts))
+### 场景 1：单表集計（全量汇总 + 条件状态集计，一条 SQL 出齐顶部卡片指标）
 
 ```typescript
-.leftJoinTable(S.TABLE_NAME, S.ALIAS, (on) => {
-  on.eqCol(col(S.ALIAS, S.COL_ID), col(O.ALIAS, O.COL_SHOP_ID))               // 关联键1：字段 = 字段
-    .eqCol(col(S.ALIAS, S.COL_TENANT_ID), col(O.ALIAS, O.COL_TENANT_ID))       // 关联键2：多租户字段 = 字段
-    .compareCol(col(O.ALIAS, O.COL_CREATED_AT), '>=', col(S.ALIAS, 'valid_from')) // 关联键3：字段比较（生效期）
-    .eq(col(S.ALIAS, S.COL_IS_DELETED), 0)                                     // 关联表过滤：自动参数化 :jp_shop_is_deleted_0
-    .in(col(S.ALIAS, 'shop_type'), [1, 2])                                     // 关联表 IN 过滤（空数组自动跳过）
-    .when(Boolean(vo.lang), (o) => o.eq(col(S.ALIAS, 'lang'), vo.lang))        // 动态 ON 条件分支
-    .orGroup((sub) => {                                                        // 带括号的 OR 条件组：AND (... OR ...)
-      sub.eq(col(S.ALIAS, 'is_global'), true).eq(col(S.ALIAS, 'region_code'), 'JP');
-    });
-})
+const qb = this.createOrderQB();
+
+QueryHelper.joinSelect(qb, O.ALIAS).selectColumnsAs<OrderSummaryRepositoryVo>({
+  totalCount:  SqlExpr.countInt(col(O.ALIAS, O.COL_ID)),
+  totalNum:    SqlExpr.sumInt(col(O.ALIAS, O.COL_NUM)),
+  totalAmount: SqlExpr.sumFloat(col(O.ALIAS, O.COL_AMOUNT)),
+  avgAmount:   SqlExpr.avgFloat(col(O.ALIAS, O.COL_AMOUNT), 2),
+  // 条件集计：仅统计 status = 1 的已支付金额合计
+  paidAmount:  SqlExpr.sumFloatWhen(`${col(O.ALIAS, O.COL_STATUS)} = 1`, col(O.ALIAS, O.COL_AMOUNT)),
+  // 条件集计：仅统计 status = 3 的已退款笔数
+  refundCount: SqlExpr.countIntWhen(`${col(O.ALIAS, O.COL_STATUS)} = 3`),
+});
+
+QueryHelper.where(qb)
+  .eq(col(O.ALIAS, O.COL_IS_DELETED), 0)
+  .eq(col(O.ALIAS, O.COL_TENANT_ID), vo.tenantId)
+  .between(col(O.ALIAS, O.COL_CREATED_AT), vo.startTime, vo.endTime);
+
+const summary = await QueryHelper.getRawOne<OrderSummaryRepositoryVo>(qb);
 ```
 
-### 3. 其他核心组件源码
-- Swagger 泛型分页装饰器：[src/common/decorators/api-paginated-response.decorator.ts](./src/common/decorators/api-paginated-response.decorator.ts)
-- 链式 `SELECT & JOIN` 构造器：[src/common/database/join-select.builder.ts](./src/common/database/join-select.builder.ts)
-- 链式动态 `WHERE` 构造器：[src/common/database/where.builder.ts](./src/common/database/where.builder.ts)
-- 统一查询、置顶排序与分页助手：[src/common/database/query.helper.ts](./src/common/database/query.helper.ts)
+### 场景 2：多表集計 A —— 多表维度分组集计（`JOIN + GROUP BY + HAVING + 集计列置顶排序 + 分页`）
+
+```typescript
+const qb = this.createOrderQB();
+
+QueryHelper.joinSelect(qb, O.ALIAS)
+  .selectColumnsAs<OrderCustomerShopStatsRepositoryVo>({
+    customerId:   SqlExpr.toInt(col(C.ALIAS, C.COL_ID)),
+    customerName: SqlExpr.coalesce(col(C.ALIAS, C.COL_NAME), ''),
+    shopId:       SqlExpr.toInt(col(S.ALIAS, S.COL_ID)),
+    shopName:     SqlExpr.coalesce(col(S.ALIAS, S.COL_SHOP_NAME), ''),
+    orderCount:   SqlExpr.countInt(col(O.ALIAS, O.COL_ID)),
+    totalNum:     SqlExpr.sumInt(col(O.ALIAS, O.COL_NUM)),
+    totalAmount:  SqlExpr.sumFloat(col(O.ALIAS, O.COL_AMOUNT)),
+    refundCount:  SqlExpr.countIntWhen(`${col(O.ALIAS, O.COL_STATUS)} = 3`),
+  })
+  .innerJoinTable(C.TABLE_NAME, C.ALIAS, (on) => {
+    on.eqCol(col(C.ALIAS, C.COL_ID), col(O.ALIAS, O.COL_CUSTOMER_ID))
+      .eqCol(col(C.ALIAS, C.COL_TENANT_ID), col(O.ALIAS, O.COL_TENANT_ID))
+      .eq(col(C.ALIAS, C.COL_IS_DELETED), 0);
+  })
+  .innerJoinTable(S.TABLE_NAME, S.ALIAS, (on) => {
+    on.eqCol(col(S.ALIAS, S.COL_ID), col(O.ALIAS, O.COL_SHOP_ID))
+      .eqCol(col(S.ALIAS, C.COL_TENANT_ID), col(O.ALIAS, O.COL_TENANT_ID))
+      .eq(col(S.ALIAS, S.COL_IS_DELETED), 0);
+  });
+
+QueryHelper.where(qb)
+  .eq(col(O.ALIAS, O.COL_IS_DELETED), 0)
+  .eq(col(O.ALIAS, O.COL_TENANT_ID), vo.tenantId)
+  .between(col(O.ALIAS, O.COL_CREATED_AT), vo.startTime, vo.endTime);
+
+// GROUP BY 分组维度 + HAVING 过滤
+QueryHelper.groupBy(qb)
+  .fields(col(C.ALIAS, C.COL_ID), col(C.ALIAS, C.COL_NAME), col(S.ALIAS, S.COL_ID), col(S.ALIAS, S.COL_SHOP_NAME))
+  .havingGte(SqlExpr.sum(col(O.ALIAS, O.COL_AMOUNT)), vo.minTotalAmount)
+  .havingGte(SqlExpr.count(col(O.ALIAS, O.COL_ID)), vo.minOrderCount);
+
+// 集计列同样支持“传参置顶 + 其余默认排序顺延”
+QueryHelper.applyPrioritySort(qb, vo, O.STATS_DEFAULT_SORTS);
+
+// paginateRaw 自动识别 GROUP BY 并使用子查询精准统计分组总条数
+return QueryHelper.paginateRaw<OrderCustomerShopStatsRepositoryVo>(qb, vo);
+```
+
+### 场景 3：多表集計 B —— 子查询预集计连表（防止关联多张一对多子表时 `SUM` 笛卡尔积翻倍）
+
+```typescript
+QueryHelper.joinSelect(qb, O.ALIAS)
+  .selectColumnsAs({
+    id: SqlExpr.toInt(col(O.ALIAS, O.COL_ID)),
+    orderNo: col(O.ALIAS, O.COL_ORDER_NO),
+    // 直接读取子查询预集计好的列并兜底 0
+    itemQtySum: SqlExpr.toInt(SqlExpr.coalesce('item_agg.qty_sum', 0)),
+  })
+  .leftJoinSubQuery(
+    (subQb) =>
+      subQb
+        .select('item.order_id', 'order_id')
+        .addSelect('SUM(item.quantity)', 'qty_sum')
+        .from('t_order_item', 'item')
+        .groupBy('item.order_id'),
+    'item_agg',
+    (on) => on.eqCol('item_agg.order_id', col(O.ALIAS, O.COL_ID)),
+  );
+```
+
+### 场景 4：安全新增、修改、原子扣减与软/硬删除 (`QueryHelper.write`)
+
+> **注意**：`UPDATE` 与 `DELETE` 语句在 SQL 中不带主表别名，因此 `whereFn` 中直接传 `O.COL_ID`、`O.COL_TENANT_ID` 等物理列名常量（无需包 `QueryHelper.col`）。
+
+```typescript
+// 1. 单条新增（RETURNING * 直接拿回生成主键）
+const entity = await QueryHelper.write(this.repo, manager).insertOne({
+  tenantId: vo.tenantId,
+  orderNo: vo.orderNo,
+  num: vo.num,
+  amount: vo.amount,
+  isDeleted: 0,
+});
+
+// 2. 大批量新增（自动按 500 条分片，防 PG 65535 参数上限报错）
+await QueryHelper.write(this.repo, manager).insertBatch(rows, 500);
+
+// 3. PostgreSQL Upsert（冲突更新 ON CONFLICT DO UPDATE）
+await QueryHelper.write(this.repo, manager).upsertByConflict(
+  rows,
+  [O.COL_TENANT_ID, O.COL_ORDER_NO], // 唯一冲突列
+  [O.COL_AMOUNT, O.COL_STATUS],      // 冲突时覆盖更新的列
+);
+
+// 4. 安全局部更新（自动忽略 undefined 属性；若 WHERE 为空则抛异常阻断全表误改）
+const affected = await QueryHelper.write(this.repo, manager).updateWhere(
+  {
+    amount: vo.amount,      // 若为 undefined 自动跳过不更新
+    refundTime: null,       // 显式传 null 会正常将数据库列置为 NULL
+    updatedAt: new Date(),
+  },
+  (w) => w.eq(O.COL_TENANT_ID, tenantId).eq(O.COL_ID, id).eq(O.COL_IS_DELETED, 0),
+);
+
+// 5. 并发安全原子自增 / 扣减（如累加发货数，并在 WHERE 中防并发超发）
+const incAffected = await QueryHelper.write(this.repo, manager).incrementWhere(
+  'shippedNum',
+  O.COL_SHIPPED_NUM,
+  deltaNum,
+  (w) =>
+    w.eq(O.COL_TENANT_ID, tenantId)
+     .eq(O.COL_ID, id)
+     .rawWhen(deltaNum > 0, `${O.COL_SHIPPED_NUM} + :d <= ${O.COL_NUM}`, { d: deltaNum }),
+);
+
+// 6. 逻辑软删除 & 物理硬删除（均内置非空 WHERE 铁闸防全表误删）
+await QueryHelper.write(this.repo, manager).softDeleteWhere(
+  { isDeleted: 1, updatedAt: new Date() },
+  (w) => w.eq(O.COL_TENANT_ID, tenantId).eq(O.COL_ID, id),
+);
+
+await QueryHelper.write(this.repo, manager).deleteWhere(
+  (w) => w.eq(O.COL_TENANT_ID, tenantId).eq(O.COL_ID, id),
+);
+```
 
 ---
 
-## 四、 `OrderRepository` 完整实战模板
+## 四、 源码索引
 
-完整模块源码见 [src/modules/order/](./src/modules/order/)：
-
-```typescript
-// src/modules/order/data/impl/OrderRepository.ts
-  async findPage(vo: OrderQueryRepositoryVo): Promise<[OrderRepositoryVo[], number]> {
-    const O = OrderRepository;
-    const C = CustomerRepository;
-    const S = ShopRepository;
-    const col = QueryHelper.col;
-
-    const qb = this.createOrderQB();
-
-    // Step 1: SELECT（含 SqlExpr 时间格式化、CAST 类型转换、COALESCE 兜底） & 多条件 JOIN
-    QueryHelper.joinSelect(qb, O.ALIAS)
-      .selectColumnsAs<OrderRepositoryVo>({
-        id: SqlExpr.toInt(col(O.ALIAS, O.COL_ID)),
-        orderNo: col(O.ALIAS, O.COL_ORDER_NO),
-        num: SqlExpr.toInt(col(O.ALIAS, O.COL_NUM)),
-        amount: SqlExpr.toFloat(SqlExpr.coalesce(col(O.ALIAS, O.COL_AMOUNT), 0)),
-        status: SqlExpr.toInt(col(O.ALIAS, O.COL_STATUS)),
-        customerName: SqlExpr.coalesce(col(C.ALIAS, C.COL_NAME), ''),
-        shopName: col(S.ALIAS, S.COL_SHOP_NAME),
-        createdAtStr: SqlExpr.formatDate(
-          col(O.ALIAS, O.COL_CREATED_AT),
-          DateFormat.DATETIME_SLASH,
-        ),
-      })
-      // 多条件 LEFT JOIN 1：主键 + 租户ID + 未删除（参数自动命名为 :jp_cust_is_deleted_0）
-      .leftJoinTable(C.TABLE_NAME, C.ALIAS, (on) => {
-        on.eqCol(col(C.ALIAS, C.COL_ID), col(O.ALIAS, O.COL_CUSTOMER_ID))
-          .eqCol(col(C.ALIAS, C.COL_TENANT_ID), col(O.ALIAS, O.COL_TENANT_ID))
-          .eq(col(C.ALIAS, C.COL_IS_DELETED), 0);
-      })
-      // 多条件 LEFT JOIN 2：主键 + 租户ID + 未删除（参数自动命名为 :jp_shop_is_deleted_1，绝不冲突）
-      .leftJoinTable(S.TABLE_NAME, S.ALIAS, (on) => {
-        on.eqCol(col(S.ALIAS, S.COL_ID), col(O.ALIAS, O.COL_SHOP_ID))
-          .eqCol(col(S.ALIAS, C.COL_TENANT_ID), col(O.ALIAS, O.COL_TENANT_ID))
-          .eq(col(S.ALIAS, S.COL_IS_DELETED), 0);
-      });
-
-    // Step 2: 动态 WHERE（支持 PostgreSQL ilike、status === 3 条件分支与跨列比较）
-    QueryHelper.where(qb)
-      .likeRight(col(O.ALIAS, O.COL_ORDER_NO), vo.orderNo)
-      .ilike(col(C.ALIAS, C.COL_NAME), vo.customerName)
-      .ilike(col(S.ALIAS, S.COL_SHOP_NAME), vo.shopName)
-      .eq(col(O.ALIAS, O.COL_STATUS), vo.status)
-      .when(vo.status === 3, (w) => {
-        w.isNotNull(col(O.ALIAS, O.COL_REFUND_TIME))
-          .gte(col(O.ALIAS, O.COL_REFUND_AMOUNT), vo.minRefundAmount);
-      })
-      .rawWhen(vo.onlyPartialShipped, `${col(O.ALIAS, O.COL_SHIPPED_NUM)} < ${col(O.ALIAS, O.COL_NUM)}`)
-      .between(col(O.ALIAS, O.COL_CREATED_AT), vo.startTime, vo.endTime)
-      .keyword([col(O.ALIAS, O.COL_ORDER_NO), col(C.ALIAS, C.COL_NAME)], vo.keyword, true);
-
-    // Step 3: 优先级动态排序（传参置顶 + 其余默认项顺延）
-    QueryHelper.applyPrioritySort(qb, vo, O.DEFAULT_SORTS, {
-      customerName: col(C.ALIAS, C.COL_NAME),
-      shopName: col(S.ALIAS, S.COL_SHOP_NAME),
-    });
-
-    // Step 4: 平铺投影分页
-    return QueryHelper.paginateRaw<OrderRepositoryVo>(qb, vo);
-  }
-```
+- 公共数据库组件：[src/common/database/](./src/common/database/)
+  - [sql-expr.helper.ts](./src/common/database/sql-expr.helper.ts)
+  - [join-on.builder.ts](./src/common/database/join-on.builder.ts)
+  - [join-select.builder.ts](./src/common/database/join-select.builder.ts)
+  - [where.builder.ts](./src/common/database/where.builder.ts)
+  - [group-having.builder.ts](./src/common/database/group-having.builder.ts)
+  - [write.builder.ts](./src/common/database/write.builder.ts)
+  - [query.helper.ts](./src/common/database/query.helper.ts)
+- Swagger 泛型分页与公共基类：[src/common/decorators/api-paginated-response.decorator.ts](./src/common/decorators/api-paginated-response.decorator.ts)、[src/common/request/base-page.request.ts](./src/common/request/base-page.request.ts)、[src/common/response/page.response.ts](./src/common/response/page.response.ts)
+- 完整三层业务模块示例：[src/modules/order/](./src/modules/order/)

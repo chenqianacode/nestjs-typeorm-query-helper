@@ -1,4 +1,10 @@
-import { Column, CreateDateColumn, Entity, PrimaryGeneratedColumn } from 'typeorm';
+import {
+  Column,
+  CreateDateColumn,
+  Entity,
+  PrimaryGeneratedColumn,
+  UpdateDateColumn,
+} from 'typeorm';
 
 @Entity('t_order')
 export class OrderEntity {
@@ -36,8 +42,14 @@ export class OrderEntity {
   refundAmount?: number;
 
   @Column({ name: 'refund_time', type: 'timestamp', nullable: true })
-  refundTime?: Date;
+  refundTime?: Date | null;
+
+  @Column({ name: 'is_deleted', type: 'int', default: 0 })
+  isDeleted: number;
 
   @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;
+
+  @UpdateDateColumn({ name: 'updated_at' })
+  updatedAt: Date;
 }

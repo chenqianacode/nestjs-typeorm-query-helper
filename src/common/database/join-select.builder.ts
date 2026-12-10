@@ -60,7 +60,7 @@ export class JoinSelectBuilder<T = any> {
 
   /**
    * 1. 【LaKeel Cloud + PostgreSQL + TypeORM 0.2.45 推荐模式】
-   * 将多表物理列或 SqlExpr 函数表达式（时间格式化、CAST 类型转换、COALESCE 等）投影为 RepositoryVO 属性别名
+   * 将多表物理列或 SqlExpr 函数表达式（时间格式化、CAST 类型转换、COALESCE、集计函数等）投影为 RepositoryVO 属性别名
    */
   selectColumnsAs<Vo = ObjectLiteral>(
     mapping: { [K in keyof Vo]?: SelectColumnOrExpr },
@@ -73,7 +73,7 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 2. 增量追加投影列（常配合 joinWhen 按需动态连表时追加关联表计算列）
+   * 2. 增量追加投影列（常配合 joinWhen 按需动态连表或子查询集计时追加计算列）
    */
   addSelectColumnsAs<Vo = ObjectLiteral>(
     mapping: { [K in keyof Vo]?: SelectColumnOrExpr },
@@ -108,7 +108,7 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 5. 有 @ManyToOne / @OneToMany 装饰器：LEFT JOIN 并只取关联表指定字段（支持多条件 on 回调）
+   * 5. 有 @ManyToOne / @OneToMany 装饰器：LEFT JOIN 并只取关联表指定字段
    */
   leftJoinFields(
     relation: string,
@@ -129,7 +129,7 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 6. 有装饰器：INNER JOIN 并只取关联表指定字段（支持多条件 on 回调）
+   * 6. 有装饰器：INNER JOIN 并只取关联表指定字段
    */
   innerJoinFields(
     relation: string,
@@ -150,8 +150,7 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 7. 【无装饰器 / static readonly 表名模式】LEFT JOIN
-   * 支持单字符串条件，或使用 (on) => on.eqCol(...).eqCol(...).eq(...) 构建多关联条件！
+   * 7. 【无装饰器 / static readonly 表名模式】LEFT JOIN（支持多条件 on 回调）
    */
   leftJoinTable(
     entityOrTableName: JoinTarget,
@@ -181,7 +180,39 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 9. 【无装饰器实体映射】多对一 / 一对一：手写 ON 条件（支持多条件 on 回调）并将关联实体映射到主表属性
+   * 9. 【多表集计防笛卡尔积膨胀神器】LEFT JOIN 预集计子查询
+   * 当主表需关联一对多明细表并计算 SUM/COUNT（尤其同时连多张子表）时，先在子查询内按外键 GROUP BY 预集计，
+   * 再 1:1 LEFT JOIN 回主表，彻底杜绝一对多行展开导致金额/数量翻倍！
+   */
+  leftJoinSubQuery(
+    subQueryFactory: (subQb: SelectQueryBuilder<any>) => SelectQueryBuilder<any>,
+    alias: string,
+    condition: JoinConditionInput,
+    parameters?: ObjectLiteral,
+  ): this {
+    this.assertValidIdentifier(alias);
+    const resolved = this.resolveJoinCondition(condition, parameters);
+    this.qb.leftJoin(subQueryFactory, alias, resolved.condition, resolved.parameters);
+    return this;
+  }
+
+  /**
+   * 10. INNER JOIN 预集计子查询
+   */
+  innerJoinSubQuery(
+    subQueryFactory: (subQb: SelectQueryBuilder<any>) => SelectQueryBuilder<any>,
+    alias: string,
+    condition: JoinConditionInput,
+    parameters?: ObjectLiteral,
+  ): this {
+    this.assertValidIdentifier(alias);
+    const resolved = this.resolveJoinCondition(condition, parameters);
+    this.qb.innerJoin(subQueryFactory, alias, resolved.condition, resolved.parameters);
+    return this;
+  }
+
+  /**
+   * 11. 【无装饰器实体映射】多对一 / 一对一：手写 ON 条件并将关联实体映射到主表属性
    */
   leftJoinMapOne(
     mapToProperty: string,
@@ -204,7 +235,7 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 10. 【无装饰器实体映射】一对多：手写 ON 条件（支持多条件 on 回调）并将关联实体数组映射到主表属性
+   * 12. 【无装饰器实体映射】一对多：手写 ON 条件并将关联实体数组映射到主表属性
    */
   leftJoinMapMany(
     mapToProperty: string,
@@ -227,7 +258,7 @@ export class JoinSelectBuilder<T = any> {
   }
 
   /**
-   * 11. 按需动态 JOIN（性能优化）：只有满足前置条件时才执行连表
+   * 13. 按需动态 JOIN（性能优化）：只有满足前置条件时才执行连表
    */
   joinWhen(
     condition: boolean | undefined | null,
