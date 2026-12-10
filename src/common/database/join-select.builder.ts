@@ -1,4 +1,4 @@
-import { SelectQueryBuilder } from 'typeorm';
+import { ObjectLiteral, SelectQueryBuilder } from 'typeorm';
 
 /** 兼容 TypeORM 0.2.45 的实体类或物理表名类型 */
 export type JoinTarget = Function | string;
@@ -21,11 +21,11 @@ export class JoinSelectBuilder<T = any> {
    * 注意：TypeORM 0.2.45 中 qb.escape 不是 public 方法，必须通过 qb.connection.driver.escape(voKey) 转义
    * （PostgreSQL 下自动生成 AS "orderNo"，防止未加引号别名被折叠为全小写 orderno）
    */
-  selectColumnsAs<Vo extends Record<string, any> = Record<string, any>>(
+  selectColumnsAs<Vo = ObjectLiteral>(
     mapping: { [K in keyof Vo]?: string },
   ): this {
     const selections: string[] = [];
-    for (const [voKey, sqlCol] of Object.entries(mapping)) {
+    for (const [voKey, sqlCol] of Object.entries(mapping as ObjectLiteral)) {
       if (!sqlCol) continue;
       this.assertValidIdentifier(voKey);
       this.assertValidIdentifier(sqlCol);
@@ -68,7 +68,7 @@ export class JoinSelectBuilder<T = any> {
     alias: string,
     fields: string[],
     condition?: string,
-    parameters?: Record<string, any>,
+    parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(relation);
     this.assertValidIdentifier(alias);
@@ -88,7 +88,7 @@ export class JoinSelectBuilder<T = any> {
     alias: string,
     fields: string[],
     condition?: string,
-    parameters?: Record<string, any>,
+    parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(relation);
     this.assertValidIdentifier(alias);
@@ -107,7 +107,7 @@ export class JoinSelectBuilder<T = any> {
     entityOrTableName: JoinTarget,
     alias: string,
     condition: string,
-    parameters?: Record<string, any>,
+    parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(alias);
     this.qb.leftJoin(entityOrTableName as any, alias, condition, parameters);
@@ -121,7 +121,7 @@ export class JoinSelectBuilder<T = any> {
     entityOrTableName: JoinTarget,
     alias: string,
     condition: string,
-    parameters?: Record<string, any>,
+    parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(alias);
     this.qb.innerJoin(entityOrTableName as any, alias, condition, parameters);
@@ -136,7 +136,7 @@ export class JoinSelectBuilder<T = any> {
     entity: JoinTarget,
     alias: string,
     condition: string,
-    parameters?: Record<string, any>,
+    parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(mapToProperty);
     this.assertValidIdentifier(alias);
@@ -152,7 +152,7 @@ export class JoinSelectBuilder<T = any> {
     entity: JoinTarget,
     alias: string,
     condition: string,
-    parameters?: Record<string, any>,
+    parameters?: ObjectLiteral,
   ): this {
     this.assertValidIdentifier(mapToProperty);
     this.assertValidIdentifier(alias);

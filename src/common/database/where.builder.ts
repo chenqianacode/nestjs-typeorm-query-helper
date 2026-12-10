@@ -1,12 +1,12 @@
-import { Brackets, SelectQueryBuilder } from 'typeorm';
+import { Brackets, ObjectLiteral, SelectQueryBuilder } from 'typeorm';
 
 /**
  * 适配 TypeORM 0.2.45 SelectQueryBuilder 与 WhereExpressionBuilder
  */
 export interface WhereQueryable {
-  where(where: string | Brackets, parameters?: Record<string, any>): any;
-  andWhere(where: string | Brackets, parameters?: Record<string, any>): any;
-  orWhere(where: string | Brackets, parameters?: Record<string, any>): any;
+  where(where: string | Brackets, parameters?: ObjectLiteral): any;
+  andWhere(where: string | Brackets, parameters?: ObjectLiteral): any;
+  orWhere(where: string | Brackets, parameters?: ObjectLiteral): any;
 }
 
 export class WhereBuilder<T = any> {
@@ -205,7 +205,7 @@ export class WhereBuilder<T = any> {
   rawWhen(
     condition: boolean | undefined | null,
     sql: string,
-    params?: Record<string, any>,
+    params?: ObjectLiteral,
   ): this {
     if (Boolean(condition)) {
       this.qb.andWhere(sql, params);
