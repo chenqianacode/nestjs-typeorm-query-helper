@@ -1,74 +1,103 @@
-# NestJS + TypeORM 公共分页、优先级排序与动态查询实现规范
+# NestJS + TypeORM 公共分页、动态查询与三层 VO 架构实现规范
 
-> **给 AI 助手的指令（Prompt）：**
-> 请严格按照本规范的设计理念、目录结构、工具类代码与分层职责，在当前 `NestJS + TypeORM` 项目中实现公共分页查询、动态 `WHERE` 拼接（含前置条件分支）、`JOIN` 关联查询以及“指定字段置顶 + 默认多字段顺延”的排序逻辑。请勿破坏项目既有的 `Controller -> IService/ServiceImpl -> IRepository/RepositoryImpl` 分层解耦结构。
+> **给内部 AI 助手的指令（Prompt）：**
+> 请严格遵循本规范的**分层职责边界、目录结构、`static readonly` 表/字段常量约定、Swagger 泛型分页装饰器以及 `QueryHelper` 四步查询流水线**，在当前 `NestJS + TypeORM` 项目中实现分页列表查询、多表 `JOIN` 与字段投影、动态 `WHERE` 拼接（含前置业务条件分支）以及“指定排序字段置顶 + 其余默认排序字段顺延”的功能。
 
 ---
 
-## 一、 项目目录结构约定
+## 一、 整体目录结构与单向依赖流
 
+### 1. 标准目录结构
 ```text
 src/
 ├── common/
+│   ├── decorators/
+│   │   └── api-paginated-response.decorator.ts  # 解决 Swagger 泛型擦除不显示 items 字段结构
 │   ├── request/
-│   │   └── base-page.request.ts      # 公共分页与排序入参基类
+│   │   └── base-page.request.ts                 # BasePageParam 纯接口 + BasePageRequest(Swagger + 校验)
 │   ├── response/
-│   │   └── page.response.ts          # 公共分页响应包装类
+│   │   └── page.response.ts                     # PageResult<T> 纯接口 + PageResponse<T>(Swagger)
 │   └── database/
-│       ├── where.builder.ts          # 链式动态 WHERE 构造器
-│       └── query.helper.ts           # 优先级排序、分页执行与查询入口工具
-└── modules/order/                    # 业务模块示例（按实际模块名替换）
+│       ├── join-select.builder.ts               # 链式 SELECT 字段投影与动态 JOIN 构造器
+│       ├── where.builder.ts                     # 链式动态 WHERE 构造器 (eq/like/between/keyword/when/rawWhen)
+│       └── query.helper.ts                      # 统一查询入口、5项默认优先级置顶重排、双模式安全分页
+└── modules/order/                               # 业务模块示例（按实际模块替换）
     ├── OrderModule.ts
     ├── controller/
-    │   ├── OrderController.ts
+    │   ├── OrderController.ts                   # 路由接入、@ApiPaginatedResponse、Request <-> ServiceVO 转换
     │   ├── request/
-    │   │   └── orderRequest.ts       # 继承 BasePageRequest
-    │   └── reponse/                  # 保持与现有项目目录命名一致
-    │       └── orderReponse.ts
+    │   │   └── orderRequest.ts                  # 继承 BasePageRequest，承载 @ApiPropertyOptional 与参数校验
+    │   └── reponse/
+    │       └── orderReponse.ts                  # 承载 @ApiProperty，定义对外前端展示契约
     ├── service/
     │   ├── IOrderService.ts
+    │   ├── servicevo/
+    │   │   └── order.service-vo.ts              # 纯 TS interface，屏蔽 HTTP/Swagger 协议，支持多入口复用
     │   └── impl/
-    │       └── OrderService.ts
+    │       └── OrderService.ts                  # 业务逻辑编排、虚拟状态拆解、跨服务聚合、事务控制
     └── data/
         ├── entities/
-        │   ├── order.entity.ts
+        │   ├── order.entity.ts                  # 数据库单表 1:1 映射（严禁反向 import Repository）
         │   ├── customer.entity.ts
-        │   └── order-item.entity.ts
+        │   └── shop.entity.ts
+        ├── repositoryvo/
+        │   └── order.repository-vo.ts           # 纯 TS interface，承载物理查询条件与多表 JOIN 平铺结果
         ├── IOrderRepository.ts
         └── impl/
-            └── OrderRepository.ts
+            ├── OrderRepository.ts               # static readonly 表名/字段常量 + col() + QueryHelper 四步查询
+            ├── CustomerRepository.ts
+            └── ShopRepository.ts
 ```
 
----
+### 2. 三层 VO 职责边界与“防过度设计”准则
 
-## 二、 核心工具类设计理念
+```text
+HTTP 请求 ──(Request)──▶ [Controller 层] ──(QueryServiceVo)──▶ [Service 层] ──(QueryRepositoryVo)──▶ [Repository 层]
+HTTP 响应 ◀─(Response)── [Controller 层] ◀─(ServiceVo)──────── [Service 层] ◀─(RepositoryVo)──────── [Repository 层]
+```
 
-### 1. `where.builder.ts` 设计理念
-1. **链式动态拼接与空值自动忽略**：替代散落的 `if` 判断。当参数为 `undefined`、`null` 或空字符串 `''` 时自动跳过；**但必须保留数字 `0` 和布尔值 `false`**（避免 `status = 0` 被误过滤）。
-2. **防参数名覆盖冲突**：对同一字段同时调用多次条件（如 `.gte('order.createdAt', start)` 与 `.lte('order.createdAt', end)`）时，内部通过自增序号 `paramIndex` 生成唯一占位符（如 `:p_order_createdAt_0`、`:p_order_createdAt_1`），杜绝参数互相覆盖。
-3. **防 SQL 注入与通配符逃逸**：
-   - 所有值均通过 TypeORM 参数化绑定传入；
-   - 所有列名强制校验正则 `/^[a-zA-Z0-9_.]+$/`，禁止非法字符拼接；
-   - `LIKE` 查询自动转义用户输入中的 `%` 和 `_` 通配符；
-   - `IN` / `NOT IN` 自动拦截空数组 `[]`，避免生成 `IN ()` 导致 SQL 语法异常。
-4. **支持前置业务条件分支（`when` / `rawWhen`）**：针对类似“`status === 3` 时才额外拼接某些条件或转换虚拟状态”的业务场景，在不打断链式调用的前提下完成条件分支与原生 SQL 表达式拼接，且内部复用同一 `paramIndex` 保证参数安全。
-
-### 2. `query.helper.ts` 设计理念
-1. **优先级置顶排序（核心业务规则）**：
-   - 支持配置 N 项默认排序规则（例如默认 5 个字段全部 `DESC`）。
-   - 当前端传入合法的 `sortKey`（如 `num`）和 `sortType`（兼容大小写 `desc`/`DESC`、`asc`/`ASC`）时，**将该字段置于 `ORDER BY` 第一优先级**，其余未被指定的默认排序字段**保持原有先后顺序顺延排在后面**（自动去重）。
-   - 使用**字段白名单映射表**（前端字段名 `key` -> 数据库真实列名 `alias.column`），既支持对 `JOIN` 关联表字段排序，又彻底阻断 `ORDER BY` SQL 注入，同时使用 `orderBy` + `addOrderBy` 严格保证 SQL 多字段排序先后顺序。
-2. **兼容 `JOIN` 的安全分页**：
-   - 统一使用 `skip().take().getManyAndCount()`，而非 `offset().limit()`。当查询包含一对多（`OneToMany`）的 `leftJoinAndSelect` 时，`offset/limit` 会按笛卡尔积展开后的行截断导致主表条数不足，而 `skip/take` 能保证返回的主表实体分页条数与 `total` 绝对准确。
+| 层级 | 核心对象 | 应该干什么 | 严禁干什么 / 防过度设计技巧 |
+| :--- | :--- | :--- | :--- |
+| **Controller 层** | `Request` / `Response` (`class`) | 1. 挂载 `@ApiProperty` / `@ApiPaginatedResponse` 生成 Swagger 文档；<br>2. 挂载 `class-validator` 做入参格式校验与类型转换；<br>3. 完成 `Request -> ServiceVO` 与 `ServiceVO -> Response` 转换。 | **严禁**写业务 `if/else` 或出现数据库字段名。<br>*注：因挂载了大量装饰器，必须使用 `class` 并与下层隔离。* |
+| **Service 层** | `ServiceVO` (`interface`) | 1. **屏蔽传输协议**（支持 HTTP / 定时任务 Cron / MQ 多入口调用）；<br>2. 业务规则编排、**前端虚拟状态拆解**、跨多个 Repository / 第三方服务聚合数据、控制事务边界。 | **防过度设计**：`ServiceVO` 统一使用**纯 TS `interface`**（零装饰器、零运行时开销），通用分页结构直接复用 `BasePageParam` 与 `PageResult<T>`。 |
+| **Repository 层** | `static readonly` + `RepositoryVO` (`interface`) | 1. 用 `static readonly` 集中定义物理表名与物理列名，消灭 SQL 魔法字符串；<br>2. 用 `QueryHelper` 完成 `SELECT & JOIN -> WHERE -> 优先级排序 -> 分页`；<br>3. 多表连表平铺结果直接输出为 `RepositoryVO`。 | **严禁**反向 `import` Service 或 Controller 层的类；<br>**严禁** `Entity` 反向 `import Repository`（防装饰器加载期循环依赖崩溃）；<br>当查询入参与 `ServiceVO` 一致时，直接通过 TS `extends` 复用类型定义。 |
 
 ---
 
-## 三、 公共基础代码片段
+## 二、 核心工具类设计理念与避坑说明
 
-### 1. 公共分页请求与响应 (`base-page.request.ts` & `page.response.ts`)
+### 1. Swagger 泛型分页装饰器 (`@ApiPaginatedResponse`)
+- **痛点**：TypeScript 编译后会擦除泛型 `PageResponse<OrderResponse>`，直接写 `@ApiOkResponse({ type: PageResponse })` 会导致 Swagger 文档中 `items` 变成无字段的 `object[]`。
+- **方案**：通过 `@ApiExtraModels(PageResponse, model)` + OpenAPI `allOf` + `getSchemaPath(model)` 动态绑定 `items` 元素模型，前端在 Swagger UI 中可直接查看完整返回字段。
+
+### 2. `join-select.builder.ts`（配合 `static readonly` 表名与物理列名）
+- **跨数据库安全投影 (`selectColumnsAs<RepositoryVo>`)**：
+  接收 `{ vo属性名: Repository.col(Repository.COL_XXX) }` 映射对象，内部调用 TypeORM 原生 `qb.escape(voKey)` 自动适配当前数据库驱动转义符（MySQL 自动加反引号 `` `orderNo` ``，PostgreSQL 自动加双引号 `"orderNo"`），既防止驼峰别名被折叠为全小写，又享受 `RepositoryVo` 属性名编译期校验。
+- **灵活连表 (`leftJoinTable` / `innerJoinTable` / `joinWhen`)**：
+  无需在 `Entity` 上强行绑死 `@ManyToOne` 外键装饰器，直接传入关联表的 `static readonly TABLE_NAME` 和 `col()` 常量即可完成多表 `JOIN`；配合 `joinWhen` 可实现“仅当传入某筛选条件时才动态连表”。
+
+### 3. `where.builder.ts`（链式动态 `WHERE` 与条件分支）
+- **智能判空**：自动跳过 `undefined`、`null`、空白字符串 `''` 和空数组 `[]`（防止 `IN ()` SQL 语法报错），**精准保留数字 `0` 和布尔值 `false`**。
+- **唯一参数名**：内置自增序号 `paramIndex`（如 `:p_o_created_at_0`、`:p_o_created_at_1`），同一字段多次调用（如 `gte` + `lte`）绝不互相覆盖参数。
+- **安全防护**：所有列名强制通过 `/^[a-zA-Z0-9_.]+$/` 白名单字符校验；`like` / `likeRight` / `keyword` 自动转义用户输入中的 `%` 和 `_` 通配符。
+- **前置业务分支 (`when` / `rawWhen`)**：优雅支持“`status === 3` 时才拼接附加条件”或跨列对比表达式，不断链、不重名。
+
+### 4. `query.helper.ts`（优先级置顶排序 + 双模式分页）
+- **优先级置顶排序 (`applyPrioritySort`)**：
+  预设 N 项默认排序规则（如默认 5 项物理列全部 `DESC`）。若前端传入合法的 `sortKey`（如 `num`）与 `sortType`（兼容 `desc`/`DESC`），自动将该字段**置顶为第一排序优先级**，其余未被指定的 4 项按原默认顺序依次追加在后面（通过 `orderBy` + `addOrderBy` 严格保序，并通过白名单映射杜绝 `ORDER BY` 注入）。
+- **物理列名平铺分页 (`paginateRaw`) vs 实体分页 (`paginate`)**：
+  - 当 `static readonly` 存的是**下划线物理列名**（如 `order_no`、`created_at`）且配合多表投影返回 `RepositoryVO` 时，**必须使用 `paginateRaw`**（内部克隆并清空 `ORDER BY` 后统计 `getCount()`，再用 `offset/limit + getRawMany()` 取数），完美规避 TypeORM `skip/take` 按驼峰属性解析元数据报错的问题，且 SQL 性能更优。
+  - 当使用 Entity 驼峰属性名且含一对多实体嵌套映射时，使用 `paginate`（`skip/take + getManyAndCount()`）。
+
+---
+
+## 三、 公共层完整代码 (`src/common/`)
+
+### 1. `base-page.request.ts` & `page.response.ts` & `@ApiPaginatedResponse`
 
 ```typescript
 // src/common/request/base-page.request.ts
+import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import { IsEnum, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
 
@@ -77,13 +106,24 @@ export enum SortType {
   DESC = 'DESC',
 }
 
-export class BasePageRequest {
+/** 纯净分页接口（供 ServiceVO / RepositoryVO 继承，零装饰器污染） */
+export interface BasePageParam {
+  page: number;
+  pageSize: number;
+  sortKey?: string;
+  sortType?: SortType;
+}
+
+/** Controller 层分页基类（含 Swagger 与校验装饰器） */
+export class BasePageRequest implements BasePageParam {
+  @ApiPropertyOptional({ description: '页码（从 1 开始）', default: 1, example: 1 })
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
   page: number = 1;
 
+  @ApiPropertyOptional({ description: '每页条数（最大 100）', default: 20, example: 20 })
   @IsOptional()
   @Type(() => Number)
   @IsInt()
@@ -91,11 +131,12 @@ export class BasePageRequest {
   @Max(100)
   pageSize: number = 20;
 
+  @ApiPropertyOptional({ description: '优先排序字段名（置顶排序，其余默认项顺延）', example: 'num' })
   @IsOptional()
   @IsString()
   sortKey?: string;
 
-  /** 兼容前端传 'desc' / 'DESC' / 'asc' / 'ASC' */
+  @ApiPropertyOptional({ description: '排序方向（兼容大小写）', enum: SortType, example: SortType.DESC })
   @IsOptional()
   @Transform(({ value }) => (typeof value === 'string' ? value.toUpperCase() : value))
   @IsEnum(SortType)
@@ -105,10 +146,26 @@ export class BasePageRequest {
 
 ```typescript
 // src/common/response/page.response.ts
-export class PageResponse<T> {
+import { ApiProperty } from '@nestjs/swagger';
+
+export interface PageResult<T> {
   items: T[];
   total: number;
   page: number;
+  pageSize: number;
+}
+
+export class PageResponse<T> implements PageResult<T> {
+  @ApiProperty({ description: '当前页数据列表', isArray: true })
+  items: T[];
+
+  @ApiProperty({ description: '总记录数', example: 125 })
+  total: number;
+
+  @ApiProperty({ description: '当前页码', example: 1 })
+  page: number;
+
+  @ApiProperty({ description: '每页条数', example: 20 })
   pageSize: number;
 
   constructor(items: T[], total: number, page: number, pageSize: number) {
@@ -120,365 +177,172 @@ export class PageResponse<T> {
 }
 ```
 
-### 2. 链式动态条件构造器 (`where.builder.ts`)
-
 ```typescript
-// src/common/database/where.builder.ts
-import { Brackets, ObjectLiteral, SelectQueryBuilder, WhereExpressionBuilder } from 'typeorm';
+// src/common/decorators/api-paginated-response.decorator.ts
+import { applyDecorators, Type } from '@nestjs/common';
+import { ApiExtraModels, ApiOkResponse, getSchemaPath } from '@nestjs/swagger';
+import { PageResponse } from '../response/page.response';
 
-export class WhereBuilder<T extends ObjectLiteral> {
-  private paramIndex = 0;
-
-  constructor(
-    private readonly qb: SelectQueryBuilder<T> | WhereExpressionBuilder,
-    private readonly prefix = 'p',
-  ) {}
-
-  private assertValidColumn(column: string): void {
-    if (!/^[a-zA-Z0-9_.]+$/.test(column)) {
-      throw new Error(`Invalid SQL column name: ${column}`);
-    }
-  }
-
-  private nextParam(column: string): string {
-    this.assertValidColumn(column);
-    const safeName = column.replace(/\./g, '_');
-    return `${this.prefix}_${safeName}_${this.paramIndex++}`;
-  }
-
-  /** 过滤 undefined / null / 空白字符串，但保留 0 和 false */
-  private hasValue(val: unknown): boolean {
-    if (val === undefined || val === null) return false;
-    if (typeof val === 'string' && val.trim() === '') return false;
-    return true;
-  }
-
-  eq(column: string, val: unknown): this {
-    if (this.hasValue(val)) {
-      const param = this.nextParam(column);
-      this.qb.andWhere(`${column} = :${param}`, { [param]: val });
-    }
-    return this;
-  }
-
-  ne(column: string, val: unknown): this {
-    if (this.hasValue(val)) {
-      const param = this.nextParam(column);
-      this.qb.andWhere(`${column} != :${param}`, { [param]: val });
-    }
-    return this;
-  }
-
-  gt(column: string, val: unknown): this {
-    if (this.hasValue(val)) {
-      const param = this.nextParam(column);
-      this.qb.andWhere(`${column} > :${param}`, { [param]: val });
-    }
-    return this;
-  }
-
-  gte(column: string, val: unknown): this {
-    if (this.hasValue(val)) {
-      const param = this.nextParam(column);
-      this.qb.andWhere(`${column} >= :${param}`, { [param]: val });
-    }
-    return this;
-  }
-
-  lt(column: string, val: unknown): this {
-    if (this.hasValue(val)) {
-      const param = this.nextParam(column);
-      this.qb.andWhere(`${column} < :${param}`, { [param]: val });
-    }
-    return this;
-  }
-
-  lte(column: string, val: unknown): this {
-    if (this.hasValue(val)) {
-      const param = this.nextParam(column);
-      this.qb.andWhere(`${column} <= :${param}`, { [param]: val });
-    }
-    return this;
-  }
-
-  /** 全模糊 LIKE %val% */
-  like(column: string, val?: string): this {
-    if (this.hasValue(val)) {
-      const param = this.nextParam(column);
-      const escaped = val!.trim().replace(/[%_]/g, '\\$&');
-      this.qb.andWhere(`${column} LIKE :${param}`, { [param]: `%${escaped}%` });
-    }
-    return this;
-  }
-
-  /** 右模糊 LIKE val%（可命中前缀索引） */
-  likeRight(column: string, val?: string): this {
-    if (this.hasValue(val)) {
-      const param = this.nextParam(column);
-      const escaped = val!.trim().replace(/[%_]/g, '\\$&');
-      this.qb.andWhere(`${column} LIKE :${param}`, { [param]: `${escaped}%` });
-    }
-    return this;
-  }
-
-  in(column: string, vals?: unknown[]): this {
-    if (Array.isArray(vals) && vals.length > 0) {
-      const param = this.nextParam(column);
-      this.qb.andWhere(`${column} IN (:...${param})`, { [param]: vals });
-    }
-    return this;
-  }
-
-  notIn(column: string, vals?: unknown[]): this {
-    if (Array.isArray(vals) && vals.length > 0) {
-      const param = this.nextParam(column);
-      this.qb.andWhere(`${column} NOT IN (:...${param})`, { [param]: vals });
-    }
-    return this;
-  }
-
-  /** 范围查询：支持单边或双边有值 */
-  between(column: string, min?: unknown, max?: unknown): this {
-    return this.gte(column, min).lte(column, max);
-  }
-
-  isNull(column: string): this {
-    this.assertValidColumn(column);
-    this.qb.andWhere(`${column} IS NULL`);
-    return this;
-  }
-
-  isNotNull(column: string): this {
-    this.assertValidColumn(column);
-    this.qb.andWhere(`${column} IS NOT NULL`);
-    return this;
-  }
-
-  /** 多字段 OR 关键字搜索：AND (col1 LIKE %kw% OR col2 LIKE %kw%) */
-  keyword(columns: string[], kw?: string): this {
-    if (this.hasValue(kw) && columns.length > 0) {
-      const param = this.nextParam('keyword');
-      const escaped = `%${kw!.trim().replace(/[%_]/g, '\\$&')}%`;
-
-      this.qb.andWhere(
-        new Brackets((subQb) => {
-          columns.forEach((col, idx) => {
-            this.assertValidColumn(col);
-            if (idx === 0) {
-              subQb.where(`${col} LIKE :${param}`, { [param]: escaped });
-            } else {
-              subQb.orWhere(`${col} LIKE :${param}`, { [param]: escaped });
-            }
-          });
-        }),
-      );
-    }
-    return this;
-  }
-
-  /**
-   * 条件分支：满足特定前置条件（例如 status === 3）时才拼接子条件，可选 else 分支
-   */
-  when(
-    condition: boolean | undefined | null,
-    onTrue: (wb: this) => void,
-    onFalse?: (wb: this) => void,
-  ): this {
-    if (Boolean(condition)) {
-      onTrue(this);
-    } else if (onFalse) {
-      onFalse(this);
-    }
-    return this;
-  }
-
-  /**
-   * 原生表达式分支：满足前置条件时拼接自定义 SQL（如跨列对比、数据库函数等）
-   */
-  rawWhen(
-    condition: boolean | undefined | null,
-    sql: string,
-    params?: ObjectLiteral,
-  ): this {
-    if (Boolean(condition)) {
-      this.qb.andWhere(sql, params);
-    }
-    return this;
-  }
-}
+export const ApiPaginatedResponse = <TModel extends Type<any>>(
+  model: TModel,
+  description = '分页查询成功',
+) => {
+  return applyDecorators(
+    ApiExtraModels(PageResponse, model),
+    ApiOkResponse({
+      description,
+      schema: {
+        allOf: [
+          { $ref: getSchemaPath(PageResponse) },
+          {
+            properties: {
+              items: {
+                type: 'array',
+                items: { $ref: getSchemaPath(model) },
+              },
+            },
+          },
+        ],
+      },
+    }),
+  );
+};
 ```
 
-### 3. 排序与分页助手 (`query.helper.ts`)
-
-```typescript
-// src/common/database/query.helper.ts
-import { ObjectLiteral, SelectQueryBuilder } from 'typeorm';
-import { BasePageRequest, SortType } from '../request/base-page.request';
-import { WhereBuilder } from './where.builder';
-
-export interface SortRule {
-  key: string;          // 前端传入的 sortKey 名称，例如 'num'
-  column: string;       // 数据库真实查询别名+字段，例如 'order.num' 或 'customer.name'
-  defaultOrder: SortType;
-}
-
-export class QueryHelper {
-  /** 1. 开启链式动态 WHERE 构造 */
-  static where<T extends ObjectLiteral>(qb: SelectQueryBuilder<T>): WhereBuilder<T> {
-    return new WhereBuilder(qb);
-  }
-
-  /**
-   * 2. 优先级重排：
-   * 若前端传了合法的 sortKey + sortType，则将其置顶为第一排序项；
-   * 默认规则列表中的其余字段保持原有顺序依次追加在后方。
-   */
-  static applyPrioritySort<T extends ObjectLiteral>(
-    qb: SelectQueryBuilder<T>,
-    req: BasePageRequest,
-    defaultRules: SortRule[],
-    extraAllowedColumns: Record<string, string> = {},
-  ): SelectQueryBuilder<T> {
-    const columnMap = new Map<string, string>();
-    defaultRules.forEach((r) => columnMap.set(r.key, r.column));
-    Object.entries(extraAllowedColumns).forEach(([k, col]) => columnMap.set(k, col));
-
-    const finalSorts: Array<{ column: string; order: SortType }> = [];
-
-    const normalizedOrder =
-      req.sortType?.toUpperCase() === SortType.ASC ? SortType.ASC : SortType.DESC;
-
-    // 前端指定排序字段置顶
-    if (req.sortKey && columnMap.has(req.sortKey)) {
-      finalSorts.push({
-        column: columnMap.get(req.sortKey)!,
-        order: req.sortType ? normalizedOrder : SortType.DESC,
-      });
-    }
-
-    // 其余默认排序项按原顺序顺延
-    for (const rule of defaultRules) {
-      if (rule.key !== req.sortKey) {
-        finalSorts.push({
-          column: rule.column,
-          order: rule.defaultOrder,
-        });
-      }
-    }
-
-    finalSorts.forEach((item, index) => {
-      if (index === 0) {
-        qb.orderBy(item.column, item.order);
-      } else {
-        qb.addOrderBy(item.column, item.order);
-      }
-    });
-
-    return qb;
-  }
-
-  /** 3. 安全分页查询（兼容一对多 leftJoinAndSelect） */
-  static async paginate<T extends ObjectLiteral>(
-    qb: SelectQueryBuilder<T>,
-    req: BasePageRequest,
-  ): Promise<[T[], number]> {
-    const page = Number(req.page) > 0 ? Number(req.page) : 1;
-    const pageSize = Number(req.pageSize) > 0 ? Number(req.pageSize) : 20;
-    const skip = (page - 1) * pageSize;
-
-    qb.skip(skip).take(pageSize);
-    return qb.getManyAndCount();
-  }
-}
-```
+### 2. `join-select.builder.ts` / `where.builder.ts` / `query.helper.ts`
+完整源码位于：
+- [src/common/database/join-select.builder.ts](./src/common/database/join-select.builder.ts)
+- [src/common/database/where.builder.ts](./src/common/database/where.builder.ts)
+- [src/common/database/query.helper.ts](./src/common/database/query.helper.ts)
 
 ---
 
-## 四、 各分层职责与代码实现模板
+## 四、 业务模块分层实现标准模板 (`src/modules/order/`)
 
-### 1. Data / Repository 层 (`data/`)
-
-#### 核心职责
-- **只关注数据访问与 SQL 组装**，不包含业务逻辑与响应 DTO 转换。
-- 在 `RepositoryImpl` 中完成：
-  1. 创建 `QueryBuilder` 并声明表关联（`leftJoinAndSelect` / `leftJoin`）；
-  2. 定义当前业务表的默认多字段排序规则常量（如默认 5 项降序）；
-  3. 使用 `QueryHelper.where(qb)` 组装动态条件与 `when` 状态分支；
-  4. 使用 `QueryHelper.applyPrioritySort(...)` 应用优先级排序；
-  5. 使用 `QueryHelper.paginate(...)` 返回 `[Entity[], total]`。
-
-#### 代码模板
-参见 `src/modules/order/data/IOrderRepository.ts` 与 `src/modules/order/data/impl/OrderRepository.ts`：
+### 1. Repository 层（`static readonly` + `RepositoryVO` + 四步查询流水线）
 
 ```typescript
-// 默认 5 项降序规则。若前端传 sortKey='num', sortType='desc'，
-// 实际排序顺序自动变为：num -> priority -> amount -> status -> createdAt
-const ORDER_DEFAULT_SORTS: SortRule[] = [
-  { key: 'priority',  column: 'order.priority',  defaultOrder: SortType.DESC },
-  { key: 'amount',    column: 'order.amount',    defaultOrder: SortType.DESC },
-  { key: 'num',       column: 'order.num',       defaultOrder: SortType.DESC },
-  { key: 'status',    column: 'order.status',    defaultOrder: SortType.DESC },
-  { key: 'createdAt', column: 'order.createdAt', defaultOrder: SortType.DESC },
-];
+// src/modules/order/data/repositoryvo/order.repository-vo.ts
+import { BasePageParam } from '../../../../common/request/base-page.request';
 
+export interface OrderQueryRepositoryVo extends BasePageParam {
+  orderNo?: string;
+  status?: number;
+  customerName?: string;
+  shopName?: string;
+  minRefundAmount?: number;
+  onlyPartialShipped?: boolean;
+  startTime?: string;
+  endTime?: string;
+  keyword?: string;
+}
+
+export interface OrderRepositoryVo {
+  id: number;
+  orderNo: string;
+  num: number;
+  amount: number;
+  status: number;
+  customerName?: string;
+  shopName?: string;
+  createdAt: Date;
+}
+```
+
+```typescript
+// src/modules/order/data/impl/OrderRepository.ts
 @Injectable()
 export class OrderRepository implements IOrderRepository {
+  // 1. 表名与物理列名常量 (static readonly)
+  static readonly TABLE_NAME = 't_order';
+  static readonly ALIAS = 'o';
+
+  static readonly COL_ID = 'id';
+  static readonly COL_ORDER_NO = 'order_no';
+  static readonly COL_CUSTOMER_ID = 'customer_id';
+  static readonly COL_SHOP_ID = 'shop_id';
+  static readonly COL_PRIORITY = 'priority';
+  static readonly COL_NUM = 'num';
+  static readonly COL_SHIPPED_NUM = 'shipped_num';
+  static readonly COL_AMOUNT = 'amount';
+  static readonly COL_STATUS = 'status';
+  static readonly COL_REFUND_AMOUNT = 'refund_amount';
+  static readonly COL_REFUND_TIME = 'refund_time';
+  static readonly COL_CREATED_AT = 'created_at';
+
+  static col(column: string, alias: string = OrderRepository.ALIAS): string {
+    return `${alias}.${column}`;
+  }
+
+  // 2. 默认 5 项降序规则
+  private static readonly DEFAULT_SORTS: SortRule[] = [
+    { key: 'priority',  column: OrderRepository.col(OrderRepository.COL_PRIORITY),   defaultOrder: SortType.DESC },
+    { key: 'amount',    column: OrderRepository.col(OrderRepository.COL_AMOUNT),     defaultOrder: SortType.DESC },
+    { key: 'num',       column: OrderRepository.col(OrderRepository.COL_NUM),        defaultOrder: SortType.DESC },
+    { key: 'status',    column: OrderRepository.col(OrderRepository.COL_STATUS),     defaultOrder: SortType.DESC },
+    { key: 'createdAt', column: OrderRepository.col(OrderRepository.COL_CREATED_AT), defaultOrder: SortType.DESC },
+  ];
+
   constructor(
     @InjectRepository(OrderEntity)
     private readonly repo: Repository<OrderEntity>,
   ) {}
 
-  async findPage(req: OrderQueryRequest): Promise<[OrderEntity[], number]> {
-    const qb = this.repo.createQueryBuilder('order');
+  async findPage(vo: OrderQueryRepositoryVo): Promise<[OrderRepositoryVo[], number]> {
+    const O = OrderRepository;
+    const C = CustomerRepository;
+    const S = ShopRepository;
 
-    // 1. JOIN 关联表
-    qb.leftJoinAndSelect('order.customer', 'customer')
-      .leftJoinAndSelect('order.items', 'items');
+    const qb = this.repo.createQueryBuilder(O.ALIAS);
 
-    // 2. 链式拼接动态 WHERE
-    QueryHelper.where(qb)
-      .likeRight('order.orderNo', req.orderNo)
-      .like('customer.name', req.customerName)
-      .eq('order.status', req.status)
-      // 前置条件示例：当 status === 3 时才附加额外筛选条件
-      .when(req.status === 3, (w) => {
-        w.isNotNull('order.refundTime')
-         .gte('order.refundAmount', req.minRefundAmount);
+    // Step 1: SELECT & JOIN
+    QueryHelper.joinSelect(qb, O.ALIAS)
+      .selectColumnsAs<OrderRepositoryVo>({
+        id: O.col(O.COL_ID),
+        orderNo: O.col(O.COL_ORDER_NO),
+        num: O.col(O.COL_NUM),
+        amount: O.col(O.COL_AMOUNT),
+        status: O.col(O.COL_STATUS),
+        createdAt: O.col(O.COL_CREATED_AT),
+        customerName: C.col(C.COL_NAME),
+        shopName: S.col(S.COL_SHOP_NAME),
       })
-      // 原生条件示例：特定条件下进行跨列比较
-      .rawWhen(req.onlyPartialShipped, 'order.shippedNum < order.num')
-      .between('order.createdAt', req.startTime, req.endTime)
-      .keyword(['order.orderNo', 'customer.name'], req.keyword);
+      .leftJoinTable(C.TABLE_NAME, C.ALIAS, `${C.col(C.COL_ID)} = ${O.col(O.COL_CUSTOMER_ID)}`)
+      .leftJoinTable(
+        S.TABLE_NAME,
+        S.ALIAS,
+        `${S.col(S.COL_ID)} = ${O.col(O.COL_SHOP_ID)} AND ${S.col(S.COL_IS_DELETED)} = :isDel`,
+        { isDel: 0 },
+      );
 
-    // 3. 优先级动态排序（同时可开放关联表字段参与排序）
-    QueryHelper.applyPrioritySort(qb, req, ORDER_DEFAULT_SORTS, {
-      customerName: 'customer.name',
+    // Step 2: 动态 WHERE（含 status === 3 条件分支与跨列比较）
+    QueryHelper.where(qb)
+      .likeRight(O.col(O.COL_ORDER_NO), vo.orderNo)
+      .like(C.col(C.COL_NAME), vo.customerName)
+      .like(S.col(S.COL_SHOP_NAME), vo.shopName)
+      .eq(O.col(O.COL_STATUS), vo.status)
+      .when(vo.status === 3, (w) => {
+        w.isNotNull(O.col(O.COL_REFUND_TIME))
+          .gte(O.col(O.COL_REFUND_AMOUNT), vo.minRefundAmount);
+      })
+      .rawWhen(vo.onlyPartialShipped, `${O.col(O.COL_SHIPPED_NUM)} < ${O.col(O.COL_NUM)}`)
+      .between(O.col(O.COL_CREATED_AT), vo.startTime, vo.endTime)
+      .keyword([O.col(O.COL_ORDER_NO), C.col(C.COL_NAME)], vo.keyword);
+
+    // Step 3: 优先级动态排序（传参置顶 + 其余顺延）
+    QueryHelper.applyPrioritySort(qb, vo, O.DEFAULT_SORTS, {
+      customerName: C.col(C.COL_NAME),
+      shopName: S.col(S.COL_SHOP_NAME),
     });
 
-    // 4. 执行分页
-    return QueryHelper.paginate(qb, req);
+    // Step 4: 平铺投影分页
+    return QueryHelper.paginateRaw<OrderRepositoryVo>(qb, vo);
   }
 }
 ```
 
----
+### 2. Service 层（`ServiceVO` + 业务编排）
+参见 [src/modules/order/service/servicevo/order.service-vo.ts](./src/modules/order/service/servicevo/order.service-vo.ts) 与 [src/modules/order/service/impl/OrderService.ts](./src/modules/order/service/impl/OrderService.ts)。
 
-### 2. Service 层 (`service/`)
-
-#### 核心职责
-- **业务编排与模型转换**：通过接口 Token 注入 `IOrderRepository`，不直接依赖 TypeORM 的 `Repository` 或 `QueryBuilder`（保持与 ORM 解耦）。
-- 将底层返回的 `Entity[]`（包含关联实体数据）裁剪、脱敏并映射为对外暴露的 `OrderResponse[]`，最终封装成 `PageResponse<OrderResponse>` 返回。
-
-参见 `src/modules/order/service/IOrderService.ts` 与 `src/modules/order/service/impl/OrderService.ts`。
-
----
-
-### 3. Controller 层 (`controller/`)
-
-#### 核心职责
-- **路由接入、入参绑定与格式校验**：
-  - `request/orderRequest.ts` 继承 `BasePageRequest`，通过 `class-validator` 与 `class-transformer` 校验和转换 Query 参数类型（需确保全局开启 `ValidationPipe({ transform: true })`）。
-  - `reponse/orderReponse.ts` 定义清晰的前端契约字段。
-  - `OrderController` 仅接收请求并转发给 `IOrderService`，不写任何业务判断或查询逻辑。
-
-参见 `src/modules/order/controller/` 目录下完整源码。
+### 3. Controller 层（Swagger 文档注解 + 参数校验 + 转发）
+参见 [src/modules/order/controller/request/orderRequest.ts](./src/modules/order/controller/request/orderRequest.ts)、[src/modules/order/controller/reponse/orderReponse.ts](./src/modules/order/controller/reponse/orderReponse.ts) 与 [src/modules/order/controller/OrderController.ts](./src/modules/order/controller/OrderController.ts)。

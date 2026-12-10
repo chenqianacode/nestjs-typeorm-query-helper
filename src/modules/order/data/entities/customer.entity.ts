@@ -1,14 +1,13 @@
-import { Column, Entity, OneToMany, PrimaryGeneratedColumn } from 'typeorm';
-import { OrderEntity } from './order.entity';
+import { Column, Entity, PrimaryGeneratedColumn } from 'typeorm';
 
-@Entity('customers')
+/**
+ * 注意：Entity 文件严禁反向 import Repository（防止装饰器加载阶段产生循环依赖导致 undefined）
+ */
+@Entity('t_customer')
 export class CustomerEntity {
-  @PrimaryGeneratedColumn()
+  @PrimaryGeneratedColumn({ name: 'id' })
   id: number;
 
-  @Column()
+  @Column({ name: 'name' })
   name: string;
-
-  @OneToMany(() => OrderEntity, (order) => order.customer)
-  orders: OrderEntity[];
 }

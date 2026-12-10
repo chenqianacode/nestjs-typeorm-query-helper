@@ -1,8 +1,7 @@
-import { OrderQueryRequest } from '../controller/request/orderRequest';
-import { OrderEntity } from './entities/order.entity';
+import { OrderQueryRepositoryVo, OrderRepositoryVo } from './repositoryvo/order.repository-vo';
 
 export const IOrderRepositoryToken = Symbol('IOrderRepository');
 
 export interface IOrderRepository {
-  findPage(req: OrderQueryRequest): Promise<[OrderEntity[], number]>;
+  findPage(vo: OrderQueryRepositoryVo): Promise<[OrderRepositoryVo[], number]>;
 }

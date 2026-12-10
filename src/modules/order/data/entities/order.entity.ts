@@ -1,49 +1,40 @@
-import {
-  Column,
-  CreateDateColumn,
-  Entity,
-  ManyToOne,
-  OneToMany,
-  PrimaryGeneratedColumn,
-} from 'typeorm';
-import { CustomerEntity } from './customer.entity';
-import { OrderItemEntity } from './order-item.entity';
+import { Column, CreateDateColumn, Entity, PrimaryGeneratedColumn } from 'typeorm';
 
-@Entity('orders')
+@Entity('t_order')
 export class OrderEntity {
-  @PrimaryGeneratedColumn()
+  @PrimaryGeneratedColumn({ name: 'id' })
   id: number;
 
-  @Column({ unique: true })
+  @Column({ name: 'order_no', unique: true })
   orderNo: string;
 
-  @Column({ type: 'int', default: 0 })
+  @Column({ name: 'customer_id', type: 'int', nullable: true })
+  customerId?: number;
+
+  @Column({ name: 'shop_id', type: 'int', nullable: true })
+  shopId?: number;
+
+  @Column({ name: 'priority', type: 'int', default: 0 })
   priority: number;
 
-  @Column({ type: 'int', default: 1 })
+  @Column({ name: 'num', type: 'int', default: 1 })
   num: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column({ name: 'shipped_num', type: 'int', default: 0 })
   shippedNum: number;
 
-  @Column({ type: 'decimal', precision: 10, scale: 2, default: 0 })
+  @Column({ name: 'amount', type: 'decimal', precision: 10, scale: 2, default: 0 })
   amount: number;
 
-  @Column({ type: 'int', default: 0 })
+  @Column({ name: 'status', type: 'int', default: 0 })
   status: number;
 
-  @Column({ type: 'decimal', precision: 10, scale: 2, nullable: true })
+  @Column({ name: 'refund_amount', type: 'decimal', precision: 10, scale: 2, nullable: true })
   refundAmount?: number;
 
-  @Column({ type: 'timestamp', nullable: true })
+  @Column({ name: 'refund_time', type: 'timestamp', nullable: true })
   refundTime?: Date;
 
-  @CreateDateColumn()
+  @CreateDateColumn({ name: 'created_at' })
   createdAt: Date;
-
-  @ManyToOne(() => CustomerEntity, (customer) => customer.orders)
-  customer?: CustomerEntity;
-
-  @OneToMany(() => OrderItemEntity, (item) => item.order)
-  items?: OrderItemEntity[];
 }
