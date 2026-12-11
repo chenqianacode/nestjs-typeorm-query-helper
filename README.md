@@ -34,6 +34,7 @@
 
 ```text
 nestjs-typeorm-query-helper/
+├── MIGRATION_PROMPT.md                          # 存量项目零破坏平滑迁移 AI 提示词与分场景指令
 ├── package.json                                 # 单包工程配置（build / typecheck / test / start）
 ├── tsconfig.json                                # 严格 TS 类型检查与测试编译配置（noImplicitAny: true）
 ├── tsconfig.build.json                          # 生产构建配置（自动排除 __tests__）
@@ -184,3 +185,12 @@ npm run typecheck
 npm run build
 npm test
 ```
+
+---
+
+## 五、 存量项目平滑迁移（AI 提示词）
+
+如需在不破坏既有接口契约、数据库映射、Repository 继承链与多租户/事务体系的前提下，将本工程架构以**增量并行、可随时回滚**的方式逐步引入存量 NestJS + TypeORM 项目，请直接复制使用：
+
+- [MIGRATION_PROMPT.md](./MIGRATION_PROMPT.md)：包含可直接粘贴给 AI 编程助手的**零破坏平滑迁移完整提示词**（内置 `Phase 0 只读体检门禁 -> Phase 1 无侵入接入底座 -> Phase 2 单点只读试点 -> Phase 3 渐进推广`、避坑对照表及分场景快捷追加指令）。
+
